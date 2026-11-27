@@ -12,6 +12,7 @@ returns, so rtspsrc cannot free its connection while still reading it.
 from __future__ import annotations
 
 import logging
+import random
 import threading
 from typing import Any, Callable
 
@@ -235,6 +236,8 @@ class CameraPlayer:
         self._status = "idle"
         self._epoch = 0
         self._codec_fails = 0
+        self._reconnect_attempt = 0
+        self._pipe_lock = threading.Lock()
         self._waiters: list[Callable[[], None]] = []
         self._video_w = 0
         self._video_h = 0
@@ -253,8 +256,6 @@ class CameraPlayer:
         self.picture.set_hexpand(True)
         self.picture.set_vexpand(True)
         self.picture.add_css_class("camera-picture")
-        self.picture.connect("notify::width", self._schedule_scale)
-        self.picture.connect("notify::height", self._schedule_scale)
         if hasattr(Gtk, "GraphicsOffload"):
             off = Gtk.GraphicsOffload(child=self.picture)
             try:
@@ -270,8 +271,6 @@ class CameraPlayer:
             self.widget: Gtk.Widget = off
         else:
             self.widget = self.picture
-        self.widget.connect("notify::width", self._schedule_scale)
-        self.widget.connect("notify::height", self._schedule_scale)
 
     @property
     def status(self) -> str:
@@ -376,14 +375,17 @@ class CameraPlayer:
         self._cancel_reconnect()
         self._epoch += 1
         epoch = self._epoch
-        delay = float(self.opts.get("reconnect_delay_s") or 3.0)
+        base_delay = max(1.0, float(self.opts.get("reconnect_delay_s") or 3.0))
+        backoff = min(60.0, base_delay * (2 ** min(self._reconnect_attempt, 4)))
+        delay = backoff * random.uniform(0.85, 1.15)
+        self._reconnect_attempt += 1
         delay_ms = max(1000, int(delay * 1000))
 
         def _re(_user=None, epoch=epoch):
             self._reconnect_id = None
             if epoch != self._epoch or not self._wanted_playing:
                 return False
-            log.info("reconnecting %s (%s)", self.cam_id, self._mode)
+            log.info("reconnecting %s (%s, attempt=%d)", self.cam_id, self._mode, self._reconnect_attempt)
             self.hard_restart()
             return False
 
@@ -399,19 +401,20 @@ class CameraPlayer:
         return True
 
     def _begin_null(self) -> None:
-        pipe = self._pipeline
-        if pipe is None or self._nulling:
-            return
-        self._nulling = True
-        self._closing = True
-        self._linked = False
+        with self._pipe_lock:
+            pipe = self._pipeline
+            if pipe is None or self._nulling:
+                return
+            self._nulling = True
+            self._closing = True
+            self._linked = False
+            self._pipeline = None
+            self._sink = None
+            self._src = None
+            self._decoder = None
+            self._scale_caps = None
         self._disconnect_bus()
         self._clear_paintable()
-        self._pipeline = None
-        self._sink = None
-        self._src = None
-        self._decoder = None
-        self._scale_caps = None
         self._video_w = 0
         self._video_h = 0
         self._applied_size = (0, 0)
@@ -562,64 +565,65 @@ class CameraPlayer:
         return Gst.PadProbeReturn.REMOVE
 
     def _handle_pad(self, pad, caps: Gst.Caps) -> None:
-        if self._closing or self._pipeline is None:
-            return
-        media, codec = classify_rtp_caps(caps)
-        if media == "audio":
-            self._link_audio(pad)
-            return
-        if self._linked or media != "video":
-            return
-        self._linked = True
-        if codec not in ("H264", "H265"):
-            log.warning("%s unsupported codec %r", self.cam_id, codec or "?")
-            GLib.idle_add(self._fail_codec, codec or "?")
-            return
-        try:
-            chain = self._build_chain(codec)
-        except Exception as exc:
-            log.error("chain %s: %s", self.cam_id, exc)
-            GLib.idle_add(self._fail_setup, str(exc))
-            return
-        for element in chain:
-            self._pipeline.add(element)
-        sink_pad = chain[0].get_static_pad("sink")
-        if pad.link(sink_pad) != Gst.PadLinkReturn.OK:
-            log.error("RTP pad link failed for %s", self.cam_id)
-            GLib.idle_add(self._fail_setup, "could not link RTP pad")
-            return
-        for left, right in zip(chain, chain[1:]):
-            if not left.link(right):
-                log.error(
-                    "link failed %s: %s -> %s",
-                    self.cam_id,
-                    left.get_factory().get_name() if left.get_factory() else "?",
-                    right.get_factory().get_name() if right.get_factory() else "?",
-                )
-                GLib.idle_add(self._fail_setup, "could not link decoder")
+        with self._pipe_lock:
+            if self._closing or self._pipeline is None:
                 return
-        if self._sink is None or not chain[-1].link(self._sink):
-            log.error("sink link failed for %s", self.cam_id)
-            GLib.idle_add(self._fail_setup, "could not link video sink")
-            return
-        for element in chain:
-            element.sync_state_with_parent()
-        self._linked = True
-        if self._decoder is not None:
-            src = self._decoder.get_static_pad("src")
+            pipeline = self._pipeline
+            sink = self._sink
+            media, codec = classify_rtp_caps(caps)
+            if media == "audio":
+                self._link_audio_locked(pipeline, pad)
+                return
+            if self._linked or media != "video":
+                return
+            self._linked = True
+            if codec not in ("H264", "H265"):
+                log.warning("%s unsupported codec %r", self.cam_id, codec or "?")
+                GLib.idle_add(self._fail_codec, codec or "?")
+                return
+            try:
+                chain = self._build_chain(codec)
+            except Exception as exc:
+                log.error("chain %s: %s", self.cam_id, exc)
+                GLib.idle_add(self._fail_setup, str(exc))
+                return
+            for element in chain:
+                pipeline.add(element)
+            sink_pad = chain[0].get_static_pad("sink")
+            if pad.link(sink_pad) != Gst.PadLinkReturn.OK:
+                log.error("RTP pad link failed for %s", self.cam_id)
+                GLib.idle_add(self._fail_setup, "could not link RTP pad")
+                return
+            for left, right in zip(chain, chain[1:]):
+                if not left.link(right):
+                    log.error(
+                        "link failed %s: %s -> %s",
+                        self.cam_id,
+                        left.get_factory().get_name() if left.get_factory() else "?",
+                        right.get_factory().get_name() if right.get_factory() else "?",
+                    )
+                    GLib.idle_add(self._fail_setup, "could not link decoder")
+                    return
+            if sink is None or not chain[-1].link(sink):
+                log.error("sink link failed for %s", self.cam_id)
+                GLib.idle_add(self._fail_setup, "could not link video sink")
+                return
+            for element in chain:
+                element.sync_state_with_parent()
+            decoder = self._decoder
+        if decoder is not None:
+            src = decoder.get_static_pad("src")
             if src is not None:
                 src.add_probe(Gst.PadProbeType.EVENT_DOWNSTREAM, self._on_decoder_event)
 
-    def _link_audio(self, pad) -> None:
-        if self._pipeline is None:
-            return
+    def _link_audio_locked(self, pipeline: Gst.Pipeline, pad) -> None:
         try:
             fake = _make("fakesink", None)
         except RuntimeError:
             return
         _set_if(fake, "sync", False)
         _set_if(fake, "async", False)
-        self._pipeline.add(fake)
+        pipeline.add(fake)
         sink_pad = fake.get_static_pad("sink")
         if pad.link(sink_pad) == Gst.PadLinkReturn.OK:
             fake.sync_state_with_parent()
@@ -780,8 +784,8 @@ class CameraPlayer:
         elif kind == Gst.MessageType.STATE_CHANGED and message.src == self._pipeline:
             _old, new, _pending = message.parse_state_changed()
             if new == Gst.State.PLAYING:
+                self._reconnect_attempt = 0
                 self._set_status(f"playing · {mode_label(self._mode)}")
-                self._schedule_scale()
                 self._log_negotiated_caps()
             elif new == Gst.State.PAUSED and self._wanted_playing:
                 self._set_status("buffering")

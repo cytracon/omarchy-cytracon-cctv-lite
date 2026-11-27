@@ -192,6 +192,7 @@ class SettingsWindow(Adw.PreferencesWindow):
         group.add(self.pass_row)
         group.add(self.path_row)
         page.add(group)
+        page.add(self._make_save_group("Write connection changes and reconnect streams"))
         self.add(page)
 
     def _build_stream_page(self) -> None:
@@ -262,6 +263,7 @@ class SettingsWindow(Adw.PreferencesWindow):
         group.add(self.mute_row)
         group.add(self.hw_row)
         page.add(group)
+        page.add(self._make_save_group("Write stream settings and reconnect"))
         self.add(page)
 
     def _build_ui_page(self) -> None:
@@ -292,6 +294,7 @@ class SettingsWindow(Adw.PreferencesWindow):
         group.add(self.width_row)
         group.add(self.height_row)
         page.add(group)
+        page.add(self._make_save_group("Write interface settings"))
         self.add(page)
 
     def _initial_layout_order(self) -> list[str]:

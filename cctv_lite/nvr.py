@@ -99,13 +99,8 @@ def _http_get(url: str, user: str, password: str, timeout: float = 6.0) -> tuple
 
     passman = HTTPPasswordMgrWithDefaultRealm()
     passman.add_password(None, url, user or "", password or "")
-    opener = build_opener(
-        HTTPDigestAuthHandler(passman),
-        HTTPBasicAuthHandler(passman),
-        # HTTPS handler with our context
-    )
-    # Install SSL context for https
     import urllib.request
+    from . import __version__
 
     https_handler = urllib.request.HTTPSHandler(context=ctx)
     opener = build_opener(
@@ -114,7 +109,7 @@ def _http_get(url: str, user: str, password: str, timeout: float = 6.0) -> tuple
         https_handler,
     )
 
-    req = Request(url, method="GET", headers={"User-Agent": "cctv-lite/0.1.5"})
+    req = Request(url, method="GET", headers={"User-Agent": f"cctv-lite/{__version__}"})
     try:
         with opener.open(req, timeout=timeout) as resp:
             body = resp.read().decode("utf-8", "replace")
@@ -173,6 +168,8 @@ def fetch_channel_names(
                     last_err = f"{url} -> HTTP {code}"
                 else:
                     last_err = f"{url} -> no response"
+                    # Port/host unreachable or timed out: skip remaining paths on this port
+                    break
     return {}, last_err
 
 
@@ -206,7 +203,7 @@ def apply_names_to_config(data: dict[str, Any], names: dict[int, str]) -> int:
     return updated
 
 
-def sync_names(config_data: dict[str, Any]) -> tuple[int, str]:
+def sync_names(config_data: dict[str, Any], timeout: float = 5.0) -> tuple[int, str]:
     """Fetch NVR names and apply to config_data in place."""
     rtsp_host = str(config_data.get("host") or "")
     http_host = str(config_data.get("http_host") or "").strip() or rtsp_host
@@ -234,6 +231,7 @@ def sync_names(config_data: dict[str, Any]) -> tuple[int, str]:
             password=password,
             http_port=http_port_i,
             http_scheme=str(http_scheme) if http_scheme else None,
+            timeout=timeout,
         )
         if names:
             break

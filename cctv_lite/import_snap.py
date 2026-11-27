@@ -135,19 +135,6 @@ def import_from_snap(path: Path | None = None) -> Config | None:
                 "enabled": True,
             }
         )
-    # include any cameras only seen as main
-    for n in sorted(by_cam.keys()):
-        if n not in cam_order:
-            slot = by_cam[n]
-            cameras.append(
-                {
-                    "id": f"cam{n:02d}",
-                    "name": f"Cam {n}",
-                    "channel_main": int(slot.get("main", n * 100 + 1)),
-                    "channel_sub": int(slot.get("sub", n * 100 + 2)),
-                    "enabled": True,
-                }
-            )
 
     if cameras:
         data["cameras"] = cameras

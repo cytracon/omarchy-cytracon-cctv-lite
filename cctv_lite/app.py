@@ -292,17 +292,30 @@ class CctvWindow(Adw.ApplicationWindow):
                 from .nvr import sync_names
 
                 data = deepcopy(self.config.data)
-                n, msg = sync_names(data)
+                n, msg = sync_names(data, timeout=2.0)
                 log.info("auto NVR name sync: %s", msg)
 
                 def apply():
                     if n > 0:
-                        self.config.data = data
-                        try:
-                            self.config.save()
-                        except Exception:
-                            log.exception("save names failed")
-                        self.refresh_labels_from_config()
+                        # Merge only updated camera names so concurrent UI/layout edits are preserved
+                        new_names = {
+                            str(c.get("id")): str(c.get("name"))
+                            for c in (data.get("cameras") or [])
+                            if isinstance(c, dict) and c.get("id") and c.get("name")
+                        }
+                        changed = False
+                        for cam in self.config.data.get("cameras") or []:
+                            if isinstance(cam, dict):
+                                cid = str(cam.get("id") or "")
+                                if cid in new_names and cam.get("name") != new_names[cid]:
+                                    cam["name"] = new_names[cid]
+                                    changed = True
+                        if changed:
+                            try:
+                                self.config.save()
+                            except Exception:
+                                log.exception("save names failed")
+                            self.refresh_labels_from_config()
                     return False
 
                 GLib.idle_add(apply)
@@ -323,10 +336,23 @@ class CctvWindow(Adw.ApplicationWindow):
 
         add("F11", self._toggle_window_fullscreen)
         add("Escape", self._on_escape)
+        add("Left", lambda: self._step_detail(-1))
+        add("Right", lambda: self._step_detail(+1))
         add("r", self.reconnect_all)
         add("space", self._toggle_pause_all)
         add("<primary>comma", self.open_settings)
         self.add_controller(controller)
+
+    def _step_detail(self, delta: int) -> None:
+        if not self._fullscreen_cam:
+            return
+        cam_ids = [cid for cid in self.config.active_layout().cameras if cid in self.players]
+        if len(cam_ids) < 2 or self._fullscreen_cam not in cam_ids:
+            return
+        idx = (cam_ids.index(self._fullscreen_cam) + delta) % len(cam_ids)
+        nxt = self.players.get(cam_ids[idx])
+        if nxt is not None:
+            self._open_single(nxt)
 
     def open_settings(self) -> None:
         if self._settings_win is not None:
@@ -361,14 +387,12 @@ class CctvWindow(Adw.ApplicationWindow):
             win.present()
         except Exception:
             log.exception("Settings failed to open")
-            # Prefer a dialog over silent failure
-            dlg = Adw.MessageDialog(
-                transient_for=self,
+            dlg = Adw.AlertDialog(
                 heading="Settings failed to open",
-                body="See logs (journalctl / terminal). Run: python3 tests/smoke_settings.py",
+                body="Check terminal output or `journalctl --user` for the traceback.",
             )
             dlg.add_response("ok", "OK")
-            dlg.present()
+            dlg.present(self)
 
     def _on_settings_closed(self, *_):
         self._settings_win = None
@@ -499,13 +523,14 @@ class CctvWindow(Adw.ApplicationWindow):
 
     def _apply_quality(self, quality: str) -> None:
         cmap = self.config.camera_map()
+        autoplay = self._fullscreen_cam is None and not self._background_suspended
         for cam_id, player in self.players.items():
             cam = cmap.get(cam_id)
             if not cam:
                 continue
             url = self.config.url_for_camera(cam, quality)
             if url != player.url:
-                player.set_url(url, autoplay=True)
+                player.set_url(url, autoplay=autoplay)
 
     def _clear_start_timers(self) -> None:
         for i in self._start_idle_ids:
@@ -809,7 +834,7 @@ class CctvWindow(Adw.ApplicationWindow):
         label.set_can_target(False)
         overlay.add_overlay(label)
         hint = Gtk.Label(
-            label="Click video or press Esc to return to overview", xalign=0.5
+            label="Click video or press Esc for overview  ·  ← / → switch camera", xalign=0.5
         )
         hint.add_css_class("camera-status")
         hint.set_halign(Gtk.Align.CENTER)
