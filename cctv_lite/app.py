@@ -17,6 +17,7 @@ from . import __app_id__, __version__
 from .config import Config, ensure_config
 from .player import CameraPlayer
 from .settings import SettingsWindow
+from .vpn import bring_down_vpn, ensure_nvr_reachable
 
 log = logging.getLogger("cctv_lite.app")
 
@@ -165,6 +166,13 @@ class CctvWindow(Adw.ApplicationWindow):
         self._detail_epoch = 0
         self._layout_epoch = 0
         self._start_idle_ids: list[int] = []
+        self._pending_release: list[CameraPlayer] = []
+        self._connected = False
+        self._connecting = False
+        self._connect_epoch = 0
+        self._vpn_started_by_us: str | None = None
+        self._connect_error: str | None = None
+        self._names_synced_once = False
         self._settings_win: SettingsWindow | None = None
         self._suppress_layout_signal = False
         self._background_suspended = False
@@ -191,8 +199,8 @@ class CctvWindow(Adw.ApplicationWindow):
         header = Adw.HeaderBar()
         header.add_css_class("toolbar-dark")
         # show title + icon in header / top bar
-        title = Adw.WindowTitle(title="CCTV Lite", subtitle=f"v{__version__}")
-        header.set_title_widget(title)
+        self._title_widget = Adw.WindowTitle(title="CCTV Lite", subtitle=f"v{__version__}")
+        header.set_title_widget(self._title_widget)
         root.append(header)
         self.header = header
         self._detail_took_fullscreen = False
@@ -206,6 +214,18 @@ class CctvWindow(Adw.ApplicationWindow):
         self.layout_dropdown.connect("notify::selected", self._on_layout_changed)
         header.pack_start(self.layout_dropdown)
 
+        self._connect_btn_content = Adw.ButtonContent(
+            icon_name="media-playback-start-symbolic",
+            label="Connect",
+        )
+        self.btn_connect = Gtk.Button(
+            child=self._connect_btn_content,
+            tooltip_text="Start camera streams",
+        )
+        self.btn_connect.add_css_class("suggested-action")
+        self.btn_connect.connect("clicked", lambda *_: self.toggle_connection())
+        header.pack_start(self.btn_connect)
+
         btn_settings = Gtk.Button(
             icon_name="emblem-system-symbolic",
             tooltip_text="Settings",
@@ -213,11 +233,11 @@ class CctvWindow(Adw.ApplicationWindow):
         btn_settings.connect("clicked", lambda *_: self.open_settings())
         header.pack_end(btn_settings)
 
-        btn_reload = Gtk.Button(
+        self.btn_reload = Gtk.Button(
             icon_name="view-refresh-symbolic", tooltip_text="Reconnect all"
         )
-        btn_reload.connect("clicked", lambda *_: self.reconnect_all())
-        header.pack_end(btn_reload)
+        self.btn_reload.connect("clicked", lambda *_: self.reconnect_all())
+        header.pack_end(self.btn_reload)
 
         btn_fs = Gtk.Button(
             icon_name="view-fullscreen-symbolic", tooltip_text="Toggle fullscreen"
@@ -248,6 +268,46 @@ class CctvWindow(Adw.ApplicationWindow):
         self.stack.set_transition_type(Gtk.StackTransitionType.NONE)
         root.append(self.stack)
 
+        self.disconnected_page = Adw.StatusPage(
+            icon_name=ICON_NAME,
+            title="CCTV Lite",
+        )
+        self.disconnected_page.set_hexpand(True)
+        self.disconnected_page.set_vexpand(True)
+
+        connect_actions = Gtk.Box(
+            orientation=Gtk.Orientation.HORIZONTAL,
+            spacing=12,
+        )
+        connect_actions.set_halign(Gtk.Align.CENTER)
+
+        self._big_connect_content = Adw.ButtonContent(
+            icon_name="media-playback-start-symbolic",
+            label="Connect",
+        )
+        self.btn_connect_big = Gtk.Button(
+            child=self._big_connect_content,
+            tooltip_text="Start camera streams",
+        )
+        self.btn_connect_big.add_css_class("suggested-action")
+        self.btn_connect_big.add_css_class("pill")
+        self.btn_connect_big.connect("clicked", lambda *_: self.connect_streams())
+        connect_actions.append(self.btn_connect_big)
+
+        self.btn_settings_big = Gtk.Button(
+            child=Adw.ButtonContent(
+                icon_name="emblem-system-symbolic",
+                label="Settings",
+            ),
+            tooltip_text="Open settings",
+        )
+        self.btn_settings_big.add_css_class("pill")
+        self.btn_settings_big.connect("clicked", lambda *_: self.open_settings())
+        connect_actions.append(self.btn_settings_big)
+
+        self.disconnected_page.set_child(connect_actions)
+        self.stack.add_named(self.disconnected_page, "disconnected")
+
         self.grid_host = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.grid_host.set_hexpand(True)
         self.grid_host.set_vexpand(True)
@@ -264,7 +324,7 @@ class CctvWindow(Adw.ApplicationWindow):
         self.single_picture_box.set_cursor(Gdk.Cursor.new_from_name("pointer"))
         self.single_host.append(self.single_picture_box)
         self.stack.add_named(self.single_host, "single")
-        self.stack.set_visible_child_name("grid")
+        self.stack.set_visible_child_name("disconnected")
 
         detail_click = Gtk.GestureClick()
         detail_click.set_button(1)
@@ -279,11 +339,208 @@ class CctvWindow(Adw.ApplicationWindow):
         self.connect("realize", lambda *_: self._watch_surface_state())
         self.connect("unrealize", lambda *_: self._unwatch_surface_state())
 
+        self._update_connection_ui()
+
+    def _disconnected_description(self) -> str:
+        if self._connect_error:
+            return self._connect_error
+        if self._connecting:
+            vpn = (self.config.data.get("vpn_connection") or "").strip()
+            if vpn:
+                return f"Checking NVR reachability / starting VPN ({vpn})…"
+            return "Connecting…"
+        if self.config.needs_setup():
+            return "No NVR or cameras configured yet. Open Settings to set up your streams."
+        layout = self.config.active_layout()
+        cmap = self.config.camera_map()
+        active_cams = sum(
+            1 for cid in layout.cameras if cid in cmap and cmap[cid].enabled
+        )
+        quality = "Main" if self._current_quality() == "main" else "Sub"
+        cam_word = "camera" if active_cams == 1 else "cameras"
+        vpn = (self.config.data.get("vpn_connection") or "").strip()
+        base = f"{layout.name}  ·  {active_cams} {cam_word}  ·  {quality} stream"
+        if vpn:
+            return f"{base}  ·  Auto-VPN: {vpn}"
+        return base
+
+    def _update_title_subtitle(self) -> None:
+        if not hasattr(self, "_title_widget"):
+            return
+        if self._connected and self._vpn_started_by_us:
+            self._title_widget.set_subtitle(f"v{__version__} · VPN: {self._vpn_started_by_us}")
+        else:
+            self._title_widget.set_subtitle(f"v{__version__}")
+
+    def _update_connection_ui(self) -> None:
+        connected = bool(self._connected)
+        connecting = bool(self._connecting)
+        if connected:
+            self._connect_btn_content.set_icon_name("media-playback-stop-symbolic")
+            self._connect_btn_content.set_label("Disconnect")
+            self.btn_connect.set_tooltip_text("Stop all camera streams")
+            self.btn_connect.remove_css_class("suggested-action")
+            self.btn_connect.add_css_class("destructive-action")
+        elif connecting:
+            self._connect_btn_content.set_icon_name("media-playback-stop-symbolic")
+            self._connect_btn_content.set_label("Cancel")
+            self.btn_connect.set_tooltip_text("Cancel connection attempt")
+            self.btn_connect.remove_css_class("suggested-action")
+            self.btn_connect.add_css_class("destructive-action")
+            self._big_connect_content.set_label("Connecting…")
+            self.btn_connect_big.set_sensitive(False)
+            self.disconnected_page.set_description(self._disconnected_description())
+            self.btn_settings_big.set_visible(False)
+            self.stack.set_visible_child_name("disconnected")
+        else:
+            self._connect_btn_content.set_icon_name("media-playback-start-symbolic")
+            self._connect_btn_content.set_label("Connect")
+            self.btn_connect.set_tooltip_text("Start camera streams")
+            self.btn_connect.remove_css_class("destructive-action")
+            self.btn_connect.add_css_class("suggested-action")
+            self._big_connect_content.set_label("Connect")
+            self.btn_connect_big.set_sensitive(True)
+            self.disconnected_page.set_description(self._disconnected_description())
+            self.btn_settings_big.set_visible(self.config.needs_setup())
+            self.stack.set_visible_child_name("disconnected")
+            try:
+                self.btn_connect_big.grab_focus()
+            except Exception:
+                pass
+        self._update_title_subtitle()
+        self.btn_reload.set_sensitive(connected)
+
+    def toggle_connection(self) -> None:
+        if self._connected or self._connecting:
+            self.disconnect_streams()
+        else:
+            self.connect_streams()
+
+    def _begin_connected_streams(self) -> None:
+        self._connected = True
+        self._connecting = False
+        self._connect_error = None
+        self._update_connection_ui()
         self.build_layout()
-        # Name sync in a worker thread — never block the GTK main loop with curl probes
-        GLib.timeout_add_seconds(3, self._auto_sync_names)
+        if not self._names_synced_once:
+            self._names_synced_once = True
+            # Name sync in a worker thread — never block the GTK main loop with curl probes
+            GLib.timeout_add_seconds(3, self._auto_sync_names)
+
+    def _stop_managed_vpn(self, blocking: bool = False) -> None:
+        vpn_name = self._vpn_started_by_us
+        self._vpn_started_by_us = None
+        if not vpn_name or not self.config.data.get("vpn_disconnect_on_close", True):
+            return
+        if blocking:
+            bring_down_vpn(vpn_name, timeout=5.0)
+            return
+        import threading
+
+        threading.Thread(
+            target=bring_down_vpn,
+            args=(vpn_name,),
+            name="cctv-vpn-down",
+            daemon=True,
+        ).start()
+
+    def connect_streams(self) -> None:
+        if self._connected or self._connecting:
+            return
+        self._connect_error = None
+        vpn_name = str(self.config.data.get("vpn_connection") or "").strip()
+        host = str(self.config.data.get("host") or "").strip()
+        port = int(self.config.data.get("port") or 554)
+        if not vpn_name or not host:
+            self._begin_connected_streams()
+            return
+
+        import threading
+
+        self._connect_epoch += 1
+        epoch = self._connect_epoch
+        self._connecting = True
+        self._update_connection_ui()
+
+        def worker():
+            ok, started_vpn, msg = ensure_nvr_reachable(host, port, vpn_name)
+
+            def finish():
+                if epoch != self._connect_epoch:
+                    if started_vpn and self.config.data.get("vpn_disconnect_on_close", True):
+                        threading.Thread(
+                            target=bring_down_vpn,
+                            args=(vpn_name,),
+                            name="cctv-vpn-cancel-down",
+                            daemon=True,
+                        ).start()
+                    return False
+                self._connecting = False
+                if started_vpn:
+                    self._vpn_started_by_us = vpn_name
+                if not ok:
+                    self._connect_error = msg or f"Failed to start VPN '{vpn_name}'"
+                    self._update_connection_ui()
+                    return False
+                log.info("Connect ready: %s", msg or "ok")
+                self._begin_connected_streams()
+                return False
+
+            GLib.idle_add(finish)
+
+        threading.Thread(target=worker, name="cctv-vpn-connect", daemon=True).start()
+
+    def disconnect_streams(self) -> None:
+        if self._connecting and not self._connected:
+            self._connect_epoch += 1
+            self._connecting = False
+            self._connect_error = None
+            self._update_connection_ui()
+            return
+        if not self._connected:
+            return
+        self._connect_epoch += 1
+        self._connecting = False
+        self._connected = False
+        self._connect_error = None
+        self._layout_epoch += 1
+        epoch = self._layout_epoch
+        self._detail_epoch += 1
+        self._fullscreen_cam = None
+        self._clear_start_timers()
+        try:
+            self.header.set_visible(True)
+        except Exception:
+            pass
+        if self._detail_took_fullscreen:
+            self._detail_took_fullscreen = False
+            if self.is_fullscreen():
+                self.unfullscreen()
+        old = list(self._pending_release)
+        old.extend(self.players.values())
+        if self._detail_player is not None:
+            old.append(self._detail_player)
+        self.players = {}
+        self.cells = {}
+        self._detail_player = None
+        self._pending_release = list(old)
+        self._update_connection_ui()
+
+        def cleanup():
+            self._pending_release = [p for p in self._pending_release if p not in old]
+            if self._connected or self._connecting or epoch != self._layout_epoch:
+                return
+            self._empty_box(self.grid_host)
+            self._empty_box(self.single_picture_box)
+            self._grid = None
+            self._stop_managed_vpn(blocking=False)
+
+        self._when_released(old, cleanup, timeout_ms=1500)
 
     def _auto_sync_names(self) -> bool:
+        if not self._connected:
+            self._names_synced_once = False
+            return False
         import threading
         from copy import deepcopy
 
@@ -368,7 +625,9 @@ class CctvWindow(Adw.ApplicationWindow):
             else:
                 style.set_color_scheme(Adw.ColorScheme.FORCE_LIGHT)
             self._reload_layout_dropdown()
-            if reconnect:
+            if not self._connected:
+                self._update_connection_ui()
+            elif reconnect:
                 self.build_layout()
             else:
                 self.refresh_labels_from_config()
@@ -433,6 +692,8 @@ class CctvWindow(Adw.ApplicationWindow):
         return list(self.players.values())
 
     def _toggle_pause_all(self) -> None:
+        if not getattr(self, "_connected", True):
+            return
         players = self._visible_players()
         any_playing = any(str(p.status).startswith("playing") for p in players)
         if any_playing:
@@ -444,7 +705,7 @@ class CctvWindow(Adw.ApplicationWindow):
             self._start_players_staggered()
 
     def _on_map(self) -> None:
-        if self._background_suspended:
+        if not getattr(self, "_connected", True) or self._background_suspended:
             return
         if not self.config.ui().get("pause_when_unmapped", True):
             return
@@ -489,6 +750,8 @@ class CctvWindow(Adw.ApplicationWindow):
         if suspended == self._background_suspended:
             return
         self._background_suspended = suspended
+        if not getattr(self, "_connected", True):
+            return
         if suspended:
             log.info("Window suspended: stopping camera streams")
             self._on_unmap()
@@ -510,7 +773,10 @@ class CctvWindow(Adw.ApplicationWindow):
             self.quality_main.set_active(True)
         else:
             self.quality_sub.set_active(True)
-        self.build_layout()
+        if self._connected:
+            self.build_layout()
+        else:
+            self._update_connection_ui()
 
     def _on_quality_toggled(self, btn: Gtk.ToggleButton):
         if not btn.get_active():
@@ -522,6 +788,9 @@ class CctvWindow(Adw.ApplicationWindow):
         return "main" if self.quality_main.get_active() else "sub"
 
     def _apply_quality(self, quality: str) -> None:
+        if not self._connected:
+            self._update_connection_ui()
+            return
         cmap = self.config.camera_map()
         autoplay = self._fullscreen_cam is None and not self._background_suspended
         for cam_id, player in self.players.items():
@@ -606,9 +875,11 @@ class CctvWindow(Adw.ApplicationWindow):
         self._clear_start_timers()
         self._detail_epoch += 1
         self._fullscreen_cam = None
-        players = list(self.players.values())
+        players = list(self._pending_release)
+        players.extend(self.players.values())
         if self._detail_player is not None:
             players.append(self._detail_player)
+        self._pending_release = []
         self._detail_player = None
         self.players.clear()
         self.cells.clear()
@@ -620,21 +891,27 @@ class CctvWindow(Adw.ApplicationWindow):
         self._grid = None
 
     def build_layout(self) -> None:
+        if not getattr(self, "_connected", True):
+            self._update_connection_ui()
+            return
         self._layout_epoch += 1
         epoch = self._layout_epoch
         self._detail_epoch += 1
         self._fullscreen_cam = None
         self._clear_start_timers()
         self._restore_grid_chrome()
-        old = list(self.players.values())
+        old = list(self._pending_release)
+        old.extend(self.players.values())
         if self._detail_player is not None:
             old.append(self._detail_player)
         self.players = {}
         self.cells = {}
         self._detail_player = None
+        self._pending_release = list(old)
 
         def populate():
-            if epoch != self._layout_epoch:
+            self._pending_release = [p for p in self._pending_release if p not in old]
+            if not getattr(self, "_connected", True) or epoch != self._layout_epoch:
                 return
             self._empty_box(self.grid_host)
             self._empty_box(self.single_picture_box)
@@ -703,7 +980,7 @@ class CctvWindow(Adw.ApplicationWindow):
 
     def _start_players_staggered(self) -> None:
         self._clear_start_timers()
-        if self._background_suspended:
+        if not getattr(self, "_connected", True) or self._background_suspended:
             return
         stagger = int(self.config.rtsp().get("stagger_ms") or 150)
         for i, player in enumerate(self.players.values()):
@@ -721,7 +998,7 @@ class CctvWindow(Adw.ApplicationWindow):
     def reconnect_all(self) -> None:
         """Fresh RTSP sessions for the streams that are actually on screen."""
         self._clear_start_timers()
-        if self._background_suspended:
+        if not getattr(self, "_connected", True) or self._background_suspended:
             return
         if self._fullscreen_cam and self._detail_player is not None:
             self._detail_player.hard_restart()
@@ -733,7 +1010,7 @@ class CctvWindow(Adw.ApplicationWindow):
     def _start_players_staggered_hard(self) -> None:
         """Staggered hard_restart (new RTSP session per camera)."""
         self._clear_start_timers()
-        if self._background_suspended:
+        if not getattr(self, "_connected", True) or self._background_suspended:
             return
         stagger = int(self.config.rtsp().get("stagger_ms") or 150)
         for i, player in enumerate(self.players.values()):
@@ -856,7 +1133,8 @@ class CctvWindow(Adw.ApplicationWindow):
 
         def _start(_detail=detail, _epoch=epoch):
             if (
-                self._background_suspended
+                not getattr(self, "_connected", True)
+                or self._background_suspended
                 or self._detail_player is not _detail
                 or _epoch != self._detail_epoch
             ):
@@ -884,7 +1162,7 @@ class CctvWindow(Adw.ApplicationWindow):
         self._restore_grid_chrome()
 
         def restart():
-            if epoch != self._detail_epoch:
+            if not getattr(self, "_connected", True) or epoch != self._detail_epoch:
                 return
             self._empty_box(self.single_picture_box)
             if self.players:
@@ -896,10 +1174,14 @@ class CctvWindow(Adw.ApplicationWindow):
             detail.destroy(on_dead=restart)
 
     def destroy_all(self) -> None:
+        self._connect_epoch += 1
+        self._connecting = False
+        self._connected = False
         if self._settings_win is not None:
             self._settings_win.destroy()
             self._settings_win = None
         self.teardown_players()
+        self._stop_managed_vpn(blocking=True)
 
 
 class CctvApplication(Adw.Application):

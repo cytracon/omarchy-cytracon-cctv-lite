@@ -182,6 +182,16 @@ class SettingsWindow(Adw.PreferencesWindow):
             str(d.get("path_template") or "/ISAPI/Streaming/channels/{channel}"),
             tooltip="Use {channel} for the stream number (e.g. 102 = cam1 sub)",
         )
+        self.vpn_row = _entry_row(
+            "VPN connection (optional)",
+            str(d.get("vpn_connection") or ""),
+            tooltip="NetworkManager VPN name (e.g. WireGuard). Started automatically on Connect if the NVR is unreachable.",
+        )
+        self.vpn_down_row = _switch_row(
+            "Disconnect VPN on stop/close",
+            bool(d.get("vpn_disconnect_on_close", True)),
+            "Only stops the VPN if CCTV Lite started it",
+        )
 
         group.add(self.host_row)
         group.add(self.port_row)
@@ -191,6 +201,8 @@ class SettingsWindow(Adw.PreferencesWindow):
         group.add(self.user_row)
         group.add(self.pass_row)
         group.add(self.path_row)
+        group.add(self.vpn_row)
+        group.add(self.vpn_down_row)
         page.add(group)
         page.add(self._make_save_group("Write connection changes and reconnect streams"))
         self.add(page)
@@ -672,6 +684,8 @@ class SettingsWindow(Adw.PreferencesWindow):
         d["user"] = self.user_row.get_text().strip()
         d["password"] = self.pass_row.get_text()
         d["path_template"] = self.path_row.get_text().strip() or d.get("path_template")
+        d["vpn_connection"] = self.vpn_row.get_text().strip()
+        d["vpn_disconnect_on_close"] = bool(self.vpn_down_row.get_active())
 
         rtsp = dict(d.get("rtsp") or {})
         rtsp["latency_ms"] = int(self.latency_row.get_value())

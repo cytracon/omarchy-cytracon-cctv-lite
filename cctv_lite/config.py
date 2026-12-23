@@ -52,6 +52,8 @@ def default_config() -> dict[str, Any]:
         "user": "",
         "password": "",
         "path_template": "/ISAPI/Streaming/channels/{channel}",
+        "vpn_connection": "",
+        "vpn_disconnect_on_close": True,
         "rtsp": {
             "latency_ms": 120,
             "protocols": "tcp",
