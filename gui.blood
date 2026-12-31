@@ -1,0 +1,1245 @@
+namespace cctv_lite.gui
+
+@derive(Copy, std.Eq, std.Show)
+pub enum SettingsTab {
+    Connection
+    Stream
+    Interface
+    Cameras
+    Layouts
+    Actions
+}
+
+@derive(std.Eq, std.Show)
+pub enum Msg {
+    FrameTick
+    SelectLayout { idx: u64 }
+    SelectCamera { idx: u64 }
+    StepDetail { delta: i64 }
+    ClearFocus
+    SetQuality { main: bool }
+    ToggleConnect
+    ToggleDetailAudio
+    ZoomStep { delta: i64 }
+    ZoomReset
+    PanStep { dx: i64, dy: i64 }
+    TakeSnapshot
+    ToggleRecord
+    SyncNames
+    ReconnectAll
+    OpenSettings
+    CloseSettings
+    SelectSettingsTab { idx: u64 }
+    EditHost { val: str }
+    EditPort { val: str }
+    EditHttpHost { val: str }
+    EditHttpPort { val: str }
+    SetHttpScheme { https: bool }
+    EditUser { val: str }
+    EditPassword { val: str }
+    EditPathTemplate { val: str }
+    EditVpn { val: str }
+    ToggleVpnDisconnect
+    EditLatency { val: str }
+    EditStagger { val: str }
+    EditReconnectDelay { val: str }
+    SetProtocol { idx: u64 }
+    ToggleDropLatency
+    ToggleMuteAudio
+    ToggleHwDecode
+    ToggleShowLabels
+    TogglePauseUnmap
+    ToggleDark
+    EditWinWidth { val: str }
+    EditWinHeight { val: str }
+    MoveCamOrder { idx: u64, delta: i64 }
+    SortCamOrder { by_name: bool }
+    EditCamName { idx: u64, val: str }
+    ToggleCamEnabled { idx: u64 }
+    SelectDraftLayout { idx: u64 }
+    AddDraftLayout
+    DeleteDraftLayout { idx: u64 }
+    EditLayoutName { val: str }
+    EditLayoutCols { val: str }
+    EditLayoutRows { val: str }
+    SetLayoutQuality { main: bool }
+    ToggleLayoutCamera { cid: str }
+    SaveSettings { reconnect: bool }
+    Quit
+}
+
+pub struct LiveCamSlot {
+    pub cam_idx: u64
+    pub handle: cctv_lite.player.StreamHandle
+    pub image_id: ui.ImageId
+    pub last_seq: u64 = 0
+    pub fps_base_seq: u64 = 0
+    pub fps: u64 = 0
+    pub last_frame_tick: u64 = 0
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub target_w: u64 = 0
+    pub target_h: u64 = 0
+    pub quality: str = "sub"
+    pub opened: bool = false
+}
+
+pub struct SettingsDraft {
+    pub host: str = ""
+    pub port: str = "554"
+    pub http_host: str = ""
+    pub http_port: str = "80"
+    pub http_scheme: str = "http"
+    pub user: str = ""
+    pub password: str = ""
+    pub path_template: str = "/ISAPI/Streaming/channels/{channel}"
+    pub vpn_connection: str = ""
+    pub vpn_disconnect_on_close: bool = true
+    pub latency_ms: str = "120"
+    pub stagger_ms: str = "250"
+    pub reconnect_delay_s: str = "3.0"
+    pub protocols: str = "tcp"
+    pub drop_on_latency: bool = true
+    pub mute_audio: bool = true
+    pub use_hardware_decode: bool = true
+    pub show_labels: bool = true
+    pub pause_when_unmapped: bool = true
+    pub dark: bool = true
+    pub window_width: str = "1600"
+    pub window_height: str = "900"
+    pub cameras: Vec<cctv_lite.config.Camera> = []
+    pub layouts: Vec<cctv_lite.config.Layout> = []
+    pub edit_layout_idx: u64 = 0
+    pub lay_name_text: str = ""
+    pub lay_cols_text: str = "2"
+    pub lay_rows_text: str = "2"
+}
+
+pub struct ViewerState {
+    pub cfg: cctv_lite.config.Config
+    pub cfg_path: str
+    pub connected: bool = true
+    pub started_vpn: str = ""
+    pub settings_open: bool = false
+    pub settings_tab: SettingsTab = .Connection
+    pub draft: SettingsDraft
+    pub focused_cam: Option<u64> = .None
+    pub quality_override: Option<str> = .None
+    pub detail_audio: bool = false
+    pub zoom_pct: u64 = 100
+    pub pan_x: i64 = 0
+    pub pan_y: i64 = 0
+    pub rec_handle: cctv_lite.player.RecHandle = cctv_lite.player.RecHandle { raw: 0 }
+    pub rec_path: str = ""
+    pub slots: Vec<LiveCamSlot> = []
+    pub scratch_rgba: Vec<u8> = []
+    pub tick_count: u64 = 0
+    pub status_line: str = "Connecting RTSP VA-API streams..."
+}
+
+priv fn parse_u64_or(s: str, fb: u64) -> u64 {
+    std.num.parse_u64(s.trim()) catch {
+        std.Malformed { .. } => fb,
+        std.Overflow => fb,
+    }
+}
+
+priv fn parse_f64_or(s: str, fb: f64) -> f64 {
+    std.num.parse_f64(s.trim()) catch {
+        std.Malformed { .. } => fb,
+    }
+}
+
+priv fn sanitize_filename(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        out.push_byte(if ok { b } else { '_' })
+    }
+    out.to_str() catch { std.Malformed { .. } => "cam" }
+}
+
+priv fn load_layout_fields(mut d: SettingsDraft) {
+    if d.layouts.is_empty() {
+        d.edit_layout_idx = 0
+        d.lay_name_text = ""
+        d.lay_cols_text = "2"
+        d.lay_rows_text = "2"
+        return
+    }
+    if d.edit_layout_idx >= d.layouts.len() {
+        d.edit_layout_idx = d.layouts.len() - 1
+    }
+    let l = d.layouts[d.edit_layout_idx]
+    d.lay_name_text = l.name.clone()
+    d.lay_cols_text = "${l.cols}"
+    d.lay_rows_text = "${l.rows}"
+}
+
+priv fn flush_layout_fields(mut d: SettingsDraft) {
+    if d.edit_layout_idx < d.layouts.len() {
+        let nm = d.lay_name_text.trim()
+        if !nm.is_empty() { d.layouts[d.edit_layout_idx].name = nm }
+        let c = parse_u64_or(d.lay_cols_text, d.layouts[d.edit_layout_idx].cols)
+        let r = parse_u64_or(d.lay_rows_text, d.layouts[d.edit_layout_idx].rows)
+        d.layouts[d.edit_layout_idx].cols = if c < 1 { 1 } else if c > 6 { 6 } else { c }
+        d.layouts[d.edit_layout_idx].rows = if r < 1 { 1 } else if r > 6 { 6 } else { r }
+    }
+}
+
+priv fn draft_from_cfg(cfg: cctv_lite.config.Config) -> SettingsDraft {
+    let ordered: Vec<cctv_lite.config.Camera> = []
+    let seen = Set.new<str>()
+    if !cfg.layouts.is_empty() {
+        for cid in cfg.layouts[0].cameras {
+            for c in cfg.cameras {
+                if c.id == cid && !seen.contains(c.id) {
+                    seen.insert(c.id.clone())
+                    ordered.push(c.clone())
+                    break
+                }
+            }
+        }
+    }
+    for c in cfg.cameras {
+        if !seen.contains(c.id) {
+            seen.insert(c.id.clone())
+            ordered.push(c.clone())
+        }
+    }
+
+    let d = SettingsDraft {
+        host: cfg.host.clone(),
+        port: "${cfg.port}",
+        http_host: cfg.http_host.clone(),
+        http_port: "${cfg.http_port}",
+        http_scheme: cfg.http_scheme.clone(),
+        user: cfg.user.clone(),
+        password: cfg.password.clone(),
+        path_template: cfg.path_template.clone(),
+        vpn_connection: cfg.vpn_connection.clone(),
+        vpn_disconnect_on_close: cfg.vpn_disconnect_on_close,
+        latency_ms: "${cfg.rtsp.latency_ms}",
+        stagger_ms: "${cfg.rtsp.stagger_ms}",
+        reconnect_delay_s: "${cfg.rtsp.reconnect_delay_s}",
+        protocols: cfg.rtsp.protocols.clone(),
+        drop_on_latency: cfg.rtsp.drop_on_latency,
+        mute_audio: cfg.rtsp.mute_audio,
+        use_hardware_decode: cfg.rtsp.use_hardware_decode,
+        show_labels: cfg.ui.show_labels,
+        pause_when_unmapped: cfg.ui.pause_when_unmapped,
+        dark: cfg.ui.dark,
+        window_width: "${cfg.ui.window_width}",
+        window_height: "${cfg.ui.window_height}",
+        cameras: ordered,
+        layouts: cfg.layouts.clone(),
+        edit_layout_idx: cfg.active_layout,
+    }
+    load_layout_fields(mut d)
+    d
+}
+
+priv fn apply_draft_to_cfg(mut draft: SettingsDraft, mut cfg: cctv_lite.config.Config) {
+    flush_layout_fields(mut draft)
+    cfg.host = draft.host.trim()
+    let p = parse_u64_or(draft.port, cfg.port)
+    cfg.port = if p == 0 || p > 65535 { 554 } else { p }
+    cfg.http_host = draft.http_host.trim()
+    let hp = parse_u64_or(draft.http_port, cfg.http_port)
+    cfg.http_port = if hp == 0 || hp > 65535 { 80 } else { hp }
+    cfg.http_scheme = if draft.http_scheme == "https" { "https" } else { "http" }
+    cfg.user = draft.user.trim()
+    cfg.password = draft.password.clone()
+    let pt = draft.path_template.trim()
+    if !pt.is_empty() { cfg.path_template = pt }
+    cfg.vpn_connection = draft.vpn_connection.trim()
+    cfg.vpn_disconnect_on_close = draft.vpn_disconnect_on_close
+
+    cfg.rtsp.latency_ms = parse_u64_or(draft.latency_ms, cfg.rtsp.latency_ms)
+    cfg.rtsp.stagger_ms = parse_u64_or(draft.stagger_ms, cfg.rtsp.stagger_ms)
+    cfg.rtsp.reconnect_delay_s = parse_f64_or(draft.reconnect_delay_s, cfg.rtsp.reconnect_delay_s)
+    cfg.rtsp.protocols = draft.protocols.clone()
+    cfg.rtsp.drop_on_latency = draft.drop_on_latency
+    cfg.rtsp.mute_audio = draft.mute_audio
+    cfg.rtsp.use_hardware_decode = draft.use_hardware_decode
+
+    cfg.ui.show_labels = draft.show_labels
+    cfg.ui.pause_when_unmapped = draft.pause_when_unmapped
+    cfg.ui.dark = draft.dark
+    let ww = parse_u64_or(draft.window_width, cfg.ui.window_width)
+    let wh = parse_u64_or(draft.window_height, cfg.ui.window_height)
+    cfg.ui.window_width = if ww < 640 { 640 } else { ww }
+    cfg.ui.window_height = if wh < 480 { 480 } else { wh }
+
+    cfg.cameras = draft.cameras.clone()
+    if !draft.layouts.is_empty() {
+        cfg.layouts = draft.layouts.clone()
+    }
+    let cam_ids: Vec<str> = []
+    for c in cfg.cameras {
+        cam_ids.push(c.id.clone())
+    }
+    if cfg.layouts.is_empty() {
+        cfg.layouts.push(cctv_lite.config.Layout {
+            name: "All 4×4 (sub)",
+            cols: 4,
+            rows: 4,
+            quality: "sub",
+            cameras: cam_ids,
+        })
+    } else if cfg.layouts[0].cameras.len() == cam_ids.len() {
+        cfg.layouts[0].cameras = cam_ids.clone()
+    }
+    if cfg.active_layout >= cfg.layouts.len() {
+        cfg.active_layout = 0
+    }
+}
+
+priv fn close_all_slots(mut s: ViewerState) needs { cctv_lite.player.GstShim } {
+    for slot in s.slots {
+        cctv_lite.player.close_stream(slot.handle)
+    }
+    s.slots.clear()
+}
+
+priv fn stop_active_recording(mut s: ViewerState) needs { cctv_lite.player.GstShim } {
+    if s.rec_handle.raw != 0 {
+        cctv_lite.player.stop_recording(s.rec_handle)
+        s.rec_handle = cctv_lite.player.RecHandle { raw: 0 }
+        s.status_line = "Saved recording: ${s.rec_path}"
+        s.rec_path = ""
+    }
+}
+
+priv fn grid_scale_dims(cols: u64, rows: u64) -> (u64, u64) {
+    let tiles = cols * rows
+    if tiles >= 9 {
+        (480, 270)
+    } else if tiles >= 4 {
+        (640, 360)
+    } else {
+        (0, 0)
+    }
+}
+
+priv fn open_active_slots(mut s: ViewerState) needs { cctv_lite.player.GstShim } {
+    close_all_slots(mut s)
+    if !s.connected || cctv_lite.config.needs_setup(s.cfg) {
+        return
+    }
+    let lay = cctv_lite.config.active_layout(s.cfg)
+    let active_q = match s.quality_override {
+        .Some(q) => q.clone(),
+        .None => lay.quality.clone(),
+    }
+
+    if s.focused_cam is .Some(ci) && ci < s.cfg.cameras.len() {
+        let cam = s.cfg.cameras[ci]
+        let url = cctv_lite.config.url_for_camera(s.cfg, cam, active_q)
+        let want_audio = s.detail_audio || !s.cfg.rtsp.mute_audio
+        let h = cctv_lite.player.open_stream_cfg(url, s.cfg.rtsp, 0, 0, want_audio)
+        s.slots.push(LiveCamSlot {
+            cam_idx: ci,
+            handle: h,
+            image_id: ui.ImageId.none(),
+            quality: active_q.clone(),
+            opened: true,
+        })
+        s.status_line = "Detail: ${cam.name} ($active_q)"
+        return
+    }
+
+    let max_tiles = lay.cols * lay.rows
+    let scale = grid_scale_dims(lay.cols, lay.rows)
+    let ordered_idxs: Vec<u64> = []
+    let used = Set.new<u64>()
+    for cid in lay.cameras {
+        for i in 0..s.cfg.cameras.len() {
+            if s.cfg.cameras[i].id == cid && s.cfg.cameras[i].enabled && !used.contains(i) {
+                used.insert(i)
+                ordered_idxs.push(i)
+                break
+            }
+        }
+    }
+    if ordered_idxs.is_empty() {
+        for i in 0..s.cfg.cameras.len() {
+            if s.cfg.cameras[i].enabled {
+                ordered_idxs.push(i)
+            }
+        }
+    }
+    for ci in ordered_idxs {
+        if s.slots.len() >= max_tiles {
+            break
+        }
+        s.slots.push(LiveCamSlot {
+            cam_idx: ci,
+            handle: cctv_lite.player.StreamHandle { raw: 0 },
+            image_id: ui.ImageId.none(),
+            target_w: scale.0,
+            target_h: scale.1,
+            quality: active_q.clone(),
+            opened: false,
+        })
+    }
+    s.tick_count = 0
+    s.status_line = "Connecting ${s.slots.len()} streams ($active_q, GPU-scaled)..."
+}
+
+priv fn poll_and_upload_frames(
+    mut s: ViewerState,
+    mut r: ui.app.Runner<ui.app.Main, Msg>,
+) needs { ui.WindowHost, cctv_lite.player.GstShim } {
+    if !s.connected {
+        return
+    }
+    let stagger_ticks: u64 = if s.cfg.rtsp.stagger_ms <= 33 { 1 } else { s.cfg.rtsp.stagger_ms / 33 }
+    if s.tick_count % stagger_ticks == 0 {
+        for i in 0..s.slots.len() {
+            if !s.slots[i].opened {
+                let ci = s.slots[i].cam_idx
+                if ci < s.cfg.cameras.len() {
+                    let url = cctv_lite.config.url_for_camera(s.cfg, s.cfg.cameras[ci], s.slots[i].quality)
+                    s.slots[i].handle = cctv_lite.player.open_stream_cfg(
+                        url,
+                        s.cfg.rtsp,
+                        s.slots[i].target_w,
+                        s.slots[i].target_h,
+                        false,
+                    )
+                    s.slots[i].last_frame_tick = s.tick_count
+                }
+                s.slots[i].opened = true
+                break
+            }
+        }
+    }
+
+    let is_detail = s.focused_cam is .Some(_)
+    let any_updated = false
+    let playing_count: u64 = 0
+    for i in 0..s.slots.len() {
+        if !s.slots[i].opened {
+            continue
+        }
+        let h = s.slots[i].handle
+        let seq = cctv_lite.player.stream_frames(h)
+        if seq > 0 {
+            playing_count += 1
+        }
+        if seq > s.slots[i].last_seq {
+            let z = if is_detail { s.zoom_pct } else { 100 }
+            let px = if is_detail { s.pan_x } else { 0 }
+            let py = if is_detail { s.pan_y } else { 0 }
+            let res = cctv_lite.player.copy_rgba_frame_zoom(h, mut s.scratch_rgba, z, px, py)
+            if res.2 {
+                let w = res.0
+                let hh = res.1
+                let cur_id = s.slots[i].image_id
+                let new_id = cur_id
+                let _ok = r.with_window(ui.app.MAIN) { mut win =>
+                    if cur_id.is_none() {
+                        new_id = win.upload_image(s.scratch_rgba.view_of(), w, hh)
+                    } else {
+                        new_id = win.replace_image(cur_id, s.scratch_rgba.view_of(), w, hh)
+                    }
+                }
+                s.slots[i].image_id = new_id
+                s.slots[i].last_seq = seq
+                s.slots[i].last_frame_tick = s.tick_count
+                s.slots[i].width = w
+                s.slots[i].height = hh
+                any_updated = true
+            }
+        } else if s.tick_count > 90 && s.tick_count % 90 == 0 {
+            let stalled = s.tick_count > s.slots[i].last_frame_tick + 360
+            if stalled || cctv_lite.player.stream_errored(h) {
+                let ci = s.slots[i].cam_idx
+                if ci < s.cfg.cameras.len() {
+                    cctv_lite.player.close_stream(h)
+                    let url = cctv_lite.config.url_for_camera(s.cfg, s.cfg.cameras[ci], s.slots[i].quality)
+                    let want_audio = is_detail && (s.detail_audio || !s.cfg.rtsp.mute_audio)
+                    s.slots[i].handle = cctv_lite.player.open_stream_cfg(
+                        url,
+                        s.cfg.rtsp,
+                        s.slots[i].target_w,
+                        s.slots[i].target_h,
+                        want_audio,
+                    )
+                    s.slots[i].last_seq = 0
+                    s.slots[i].fps_base_seq = 0
+                    s.slots[i].fps = 0
+                    s.slots[i].last_frame_tick = s.tick_count
+                }
+            }
+        }
+        if s.tick_count > 0 && s.tick_count % 30 == 0 {
+            let delta = if seq >= s.slots[i].fps_base_seq { seq - s.slots[i].fps_base_seq } else { 0 }
+            s.slots[i].fps = delta
+            s.slots[i].fps_base_seq = seq
+        }
+    }
+    if any_updated {
+        if s.rec_handle.raw != 0 {
+            s.status_line = "REC ● $playing_count/${s.slots.len()} playing"
+        } else {
+            s.status_line = "$playing_count/${s.slots.len()} playing"
+        }
+        r.invalidate(ui.app.MAIN)
+    }
+}
+
+priv fn settings_tab_idx(t: SettingsTab) -> u64 {
+    match t {
+        .Connection => 0,
+        .Stream => 1,
+        .Interface => 2,
+        .Cameras => 3,
+        .Layouts => 4,
+        .Actions => 5,
+    }
+}
+
+priv fn settings_tab_from_idx(i: u64) -> SettingsTab {
+    match i {
+        0 => .Connection,
+        1 => .Stream,
+        2 => .Interface,
+        3 => .Cameras,
+        4 => .Layouts,
+        _ => .Actions,
+    }
+}
+
+priv fn draw_settings(s: ViewerState, mut v: ui.View<Msg>) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x1b1e27, 1.0)),
+        border: .Some(ui.Color.from_rgb(0x2c3242, 1.0)),
+        border_w: 1.0,
+        radius: 10.0,
+        pad: ui.Insets.all(14.0),
+    })
+    let f_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x12151c, 1.0)),
+        border: .Some(ui.Color.from_rgb(0x323a4d, 1.0)),
+        border_w: 1.0,
+        radius: 6.0,
+        pad: ui.Insets.xy(10.0, 6.0),
+        color: .Some(ui.Color.from_rgb(0xe8eef7, 1.0)),
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR),
+    })
+    let muted_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+        color: .Some(ui.Color.from_rgb(0x9aa7b8, 1.0)),
+    })
+    let hdr_st = v.style(ui.Style {
+        font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD),
+        color: .Some(ui.Color.from_rgb(0xe8eef7, 1.0)),
+    })
+
+    let tabs = ["Connection", "Stream", "Interface", "Cameras", "Layouts", "Actions"]
+    let cur_idx = settings_tab_idx(s.settings_tab)
+
+    v.col("settings_root", ui.Box { h: .Fill, pad: ui.Insets.all(16.0), gap: 12.0 }) { mut v =>
+        v.row("set_hdr", ui.Box { gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.row("set_tabs", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                v.text("set_title", "CCTV Lite Settings", hdr_st)
+                v.spacer("set_sp", .Fixed(10.0), .Fixed(1.0))
+                for i in 0..tabs.len() {
+                    let k = if i == cur_idx { ui.kit.ButtonKind.Primary } else { ui.kit.ButtonKind.Secondary }
+                    ui.kit.button(mut v, "stab_$i", tabs[i], ui.kit.ButtonStyle { kind: k, size: .Sm }, .Dark, Msg.SelectSettingsTab { idx: i })
+                }
+            }
+            v.row("set_save_btns", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                ui.kit.button(mut v, "btn_save_only", "Save", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.SaveSettings { reconnect: false })
+                ui.kit.button(mut v, "btn_save_app", "Save and Apply", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, .Dark, Msg.SaveSettings { reconnect: true })
+                ui.kit.button(mut v, "btn_close_set", "Close (Esc)", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, Msg.CloseSettings)
+            }
+        }
+
+        v.scroll("set_body", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+            match s.settings_tab {
+                .Connection => {
+                    v.col("conn_card", ui.Box { style: card_st, gap: 10.0 }) { mut v =>
+                        v.text("conn_h", "NVR / Recorder — RTSP & ISAPI", hdr_st)
+                        v.row("r_host", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                            v.text("l_host", "RTSP Host / IP:", muted_st)
+                            v.field("f_host", "192.168.x.x", s.draft.host, ui.FieldSpec { style: f_st, w: .Fixed(260.0), h: .Fixed(30.0) }, |move val| Msg.EditHost { val: move val })
+                            v.text("l_port", "RTSP Port:", muted_st)
+                            v.field("f_port", "554", s.draft.port, ui.FieldSpec { style: f_st, w: .Fixed(80.0), h: .Fixed(30.0) }, |move val| Msg.EditPort { val: move val })
+                        }
+                        v.row("r_hhost", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                            v.text("l_hhost", "HTTP Host (names):", muted_st)
+                            v.field("f_hhost", "Optional LAN IP", s.draft.http_host, ui.FieldSpec { style: f_st, w: .Fixed(220.0), h: .Fixed(30.0) }, |move val| Msg.EditHttpHost { val: move val })
+                            v.text("l_hport", "HTTP Port:", muted_st)
+                            v.field("f_hport", "80", s.draft.http_port, ui.FieldSpec { style: f_st, w: .Fixed(80.0), h: .Fixed(30.0) }, |move val| Msg.EditHttpPort { val: move val })
+                            let k_http = if s.draft.http_scheme != "https" { ui.kit.ButtonKind.Primary } else { ui.kit.ButtonKind.Secondary }
+                            let k_https = if s.draft.http_scheme == "https" { ui.kit.ButtonKind.Primary } else { ui.kit.ButtonKind.Secondary }
+                            ui.kit.button(mut v, "b_http", "http", ui.kit.ButtonStyle { kind: k_http, size: .Sm }, .Dark, Msg.SetHttpScheme { https: false })
+                            ui.kit.button(mut v, "b_https", "https", ui.kit.ButtonStyle { kind: k_https, size: .Sm }, .Dark, Msg.SetHttpScheme { https: true })
+                        }
+                        v.row("r_cred", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                            v.text("l_user", "Username:", muted_st)
+                            v.field("f_user", "admin", s.draft.user, ui.FieldSpec { style: f_st, w: .Fixed(200.0), h: .Fixed(30.0) }, |move val| Msg.EditUser { val: move val })
+                            v.text("l_pass", "Password:", muted_st)
+                            v.field("f_pass", "Password", s.draft.password, ui.FieldSpec { style: f_st, w: .Fixed(200.0), h: .Fixed(30.0) }, |move val| Msg.EditPassword { val: move val })
+                        }
+                        v.row("r_tmpl", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                            v.text("l_tmpl", "Path template:", muted_st)
+                            v.field("f_tmpl", "/ISAPI/Streaming/channels/{channel}", s.draft.path_template, ui.FieldSpec { style: f_st, w: .Fixed(380.0), h: .Fixed(30.0) }, |move val| Msg.EditPathTemplate { val: move val })
+                        }
+                        v.row("r_vpn", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                            v.text("l_vpn", "VPN connection (optional):", muted_st)
+                            v.field("f_vpn", "NetworkManager VPN name", s.draft.vpn_connection, ui.FieldSpec { style: f_st, w: .Fixed(240.0), h: .Fixed(30.0) }, |move val| Msg.EditVpn { val: move val })
+                        }
+                        ui.kit.checkbox(mut v, "c_vpnd", "Disconnect VPN on stop/close (only if CCTV Lite started it)", if s.draft.vpn_disconnect_on_close { .Checked } else { .Unchecked }, Msg.ToggleVpnDisconnect, .Dark)
+                    }
+                },
+                .Stream => {
+                    v.col("str_card", ui.Box { style: card_st, gap: 10.0 }) { mut v =>
+                        v.text("str_h", "RTSP / Performance", hdr_st)
+                        v.row("r_lat", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                            v.text("l_lat", "Latency (ms):", muted_st)
+                            v.field("f_lat", "120", s.draft.latency_ms, ui.FieldSpec { style: f_st, w: .Fixed(90.0), h: .Fixed(30.0) }, |move val| Msg.EditLatency { val: move val })
+                            v.text("l_stag", "Stagger start (ms):", muted_st)
+                            v.field("f_stag", "250", s.draft.stagger_ms, ui.FieldSpec { style: f_st, w: .Fixed(90.0), h: .Fixed(30.0) }, |move val| Msg.EditStagger { val: move val })
+                            v.text("l_rec", "Reconnect delay (s):", muted_st)
+                            v.field("f_rec", "3.0", s.draft.reconnect_delay_s, ui.FieldSpec { style: f_st, w: .Fixed(80.0), h: .Fixed(30.0) }, |move val| Msg.EditReconnectDelay { val: move val })
+                        }
+                        v.row("r_proto", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                            v.text("l_proto", "Protocol:", muted_st)
+                            let protos = ["tcp", "udp", "udp-mcast", "http"]
+                            for i in 0..protos.len() {
+                                let k = if s.draft.protocols == protos[i] { ui.kit.ButtonKind.Primary } else { ui.kit.ButtonKind.Secondary }
+                                ui.kit.button(mut v, "pr_$i", protos[i], ui.kit.ButtonStyle { kind: k, size: .Sm }, .Dark, Msg.SetProtocol { idx: i })
+                            }
+                        }
+                        ui.kit.checkbox(mut v, "c_drop", "Drop on latency (drop late frames instead of buffering)", if s.draft.drop_on_latency { .Checked } else { .Unchecked }, Msg.ToggleDropLatency, .Dark)
+                        ui.kit.checkbox(mut v, "c_mute", "Mute audio by default (can still enable Audio in detail view)", if s.draft.mute_audio { .Checked } else { .Unchecked }, Msg.ToggleMuteAudio, .Dark)
+                        ui.kit.checkbox(mut v, "c_hw", "Prefer hardware decode + GPU tile scaling (VA-API)", if s.draft.use_hardware_decode { .Checked } else { .Unchecked }, Msg.ToggleHwDecode, .Dark)
+                    }
+                },
+                .Interface => {
+                    v.col("ui_card", ui.Box { style: card_st, gap: 10.0 }) { mut v =>
+                        v.text("ui_h", "Window & Appearance", hdr_st)
+                        ui.kit.checkbox(mut v, "c_lbl", "Show camera labels", if s.draft.show_labels { .Checked } else { .Unchecked }, Msg.ToggleShowLabels, .Dark)
+                        ui.kit.checkbox(mut v, "c_pun", "Pause when window hidden", if s.draft.pause_when_unmapped { .Checked } else { .Unchecked }, Msg.TogglePauseUnmap, .Dark)
+                        ui.kit.checkbox(mut v, "c_drk", "Dark theme", if s.draft.dark { .Checked } else { .Unchecked }, Msg.ToggleDark, .Dark)
+                        v.row("r_wh", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                            v.text("l_ww", "Default width:", muted_st)
+                            v.field("f_ww", "1600", s.draft.window_width, ui.FieldSpec { style: f_st, w: .Fixed(100.0), h: .Fixed(30.0) }, |move val| Msg.EditWinWidth { val: move val })
+                            v.text("l_wh", "Default height:", muted_st)
+                            v.field("f_wh", "900", s.draft.window_height, ui.FieldSpec { style: f_st, w: .Fixed(100.0), h: .Fixed(30.0) }, |move val| Msg.EditWinHeight { val: move val })
+                        }
+                    }
+                },
+                .Cameras => {
+                    v.col("cam_card", ui.Box { style: card_st, gap: 8.0 }) { mut v =>
+                        v.row("cam_top", ui.Box { gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("cam_h", "Grid Order, Names & Enabled (${s.draft.cameras.len()} cameras)", hdr_st)
+                            v.row("cam_sort", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                                ui.kit.button(mut v, "b_s16", "Sort 1–16", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.SortCamOrder { by_name: false })
+                                ui.kit.button(mut v, "b_saz", "Sort A–Z", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.SortCamOrder { by_name: true })
+                            }
+                        }
+                        for i in 0..s.draft.cameras.len() {
+                            let c = s.draft.cameras[i]
+                            v.row("cam_r_$i", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                                v.text("cam_num_$i", "${i + 1}.", muted_st)
+                                ui.kit.button(mut v, "c_up_$i", "↑", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: i == 0 }, .Dark, Msg.MoveCamOrder { idx: i, delta: -1 })
+                                ui.kit.button(mut v, "c_dn_$i", "↓", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: i + 1 >= s.draft.cameras.len() }, .Dark, Msg.MoveCamOrder { idx: i, delta: 1 })
+                                ui.kit.checkbox(mut v, "c_en_$i", "", if c.enabled { .Checked } else { .Unchecked }, Msg.ToggleCamEnabled { idx: i }, .Dark)
+                                v.field("c_nm_$i", c.id, c.name, ui.FieldSpec { style: f_st, w: .Fixed(260.0), h: .Fixed(28.0) }, |move val| Msg.EditCamName { idx: i, val: move val })
+                                v.text("c_ch_$i", "${c.id} · main=${c.channel_main} sub=${c.channel_sub}", muted_st)
+                            }
+                        }
+                    }
+                },
+                .Layouts => {
+                    v.col("lay_card", ui.Box { style: card_st, gap: 10.0 }) { mut v =>
+                        v.row("lay_top", ui.Box { gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("lay_h", "Custom Layouts & Camera Groups (${s.draft.layouts.len()})", hdr_st)
+                            ui.kit.button(mut v, "b_add_lay", "+ New Layout", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, .Dark, Msg.AddDraftLayout)
+                        }
+                        v.row("lay_pills", ui.Box { gap: 6.0 }) { mut v =>
+                            for i in 0..s.draft.layouts.len() {
+                                let k = if i == s.draft.edit_layout_idx { ui.kit.ButtonKind.Primary } else { ui.kit.ButtonKind.Secondary }
+                                ui.kit.button(mut v, "lp_$i", s.draft.layouts[i].name, ui.kit.ButtonStyle { kind: k, size: .Sm }, .Dark, Msg.SelectDraftLayout { idx: i })
+                            }
+                        }
+                        if s.draft.edit_layout_idx < s.draft.layouts.len() {
+                            let cur_l = s.draft.layouts[s.draft.edit_layout_idx]
+                            v.row("le_r1", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                                v.text("le_nl", "Name:", muted_st)
+                                v.field("f_ln", "Layout Name", s.draft.lay_name_text, ui.FieldSpec { style: f_st, w: .Fixed(240.0), h: .Fixed(30.0) }, |move val| Msg.EditLayoutName { val: move val })
+                                v.text("le_cl", "Cols:", muted_st)
+                                v.field("f_lc", "2", s.draft.lay_cols_text, ui.FieldSpec { style: f_st, w: .Fixed(60.0), h: .Fixed(30.0) }, |move val| Msg.EditLayoutCols { val: move val })
+                                v.text("le_rl", "Rows:", muted_st)
+                                v.field("f_lr", "2", s.draft.lay_rows_text, ui.FieldSpec { style: f_st, w: .Fixed(60.0), h: .Fixed(30.0) }, |move val| Msg.EditLayoutRows { val: move val })
+                                let k_sub = if cur_l.quality != "main" { ui.kit.ButtonKind.Primary } else { ui.kit.ButtonKind.Secondary }
+                                let k_main = if cur_l.quality == "main" { ui.kit.ButtonKind.Primary } else { ui.kit.ButtonKind.Secondary }
+                                ui.kit.button(mut v, "lq_s", "Sub", ui.kit.ButtonStyle { kind: k_sub, size: .Sm }, .Dark, Msg.SetLayoutQuality { main: false })
+                                ui.kit.button(mut v, "lq_m", "Main", ui.kit.ButtonStyle { kind: k_main, size: .Sm }, .Dark, Msg.SetLayoutQuality { main: true })
+                                if s.draft.layouts.len() > 1 {
+                                    ui.kit.button(mut v, "b_del_lay", "Delete", ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, .Dark, Msg.DeleteDraftLayout { idx: s.draft.edit_layout_idx })
+                                }
+                            }
+                            v.text("le_cams_h", "Included cameras (${cur_l.cameras.len()} selected):", muted_st)
+                            for i in 0..s.draft.cameras.len() {
+                                let c = s.draft.cameras[i]
+                                let in_lay = cur_l.cameras.contains(c.id)
+                                ui.kit.checkbox(mut v, "lc_chk_$i", "${c.name} (${c.id})", if in_lay { .Checked } else { .Unchecked }, Msg.ToggleLayoutCamera { cid: c.id.clone() }, .Dark)
+                            }
+                        }
+                    }
+                },
+                .Actions => {
+                    v.col("act_card", ui.Box { style: card_st, gap: 10.0 }) { mut v =>
+                        v.text("act_h", "Tools & Config", hdr_st)
+                        v.row("a_sync", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                            ui.kit.button(mut v, "b_nvr_s", "Sync names from NVR (ISAPI)", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, .Dark, Msg.SyncNames)
+                            v.text("a_sync_d", "Requires HTTP access to the recorder", muted_st)
+                        }
+                        v.text("a_cfgp", "Config file: ${s.cfg_path}", muted_st)
+                        v.text("a_snap", "Snapshots: ~/Pictures/CCTV-Lite/ · Recordings: ~/Videos/CCTV-Lite/", muted_st)
+                    }
+                },
+            }
+        }
+    }
+}
+
+pub fn draw(s: ViewerState, mut v: ui.View<Msg>) {
+    let lay = cctv_lite.config.active_layout(s.cfg)
+    let active_q = match s.quality_override {
+        .Some(q) => q.clone(),
+        .None => lay.quality.clone(),
+    }
+    let vp = v.vp()
+    let win_w = if vp.w > 200.0 { vp.w } else { 1600.0 }
+    let win_h = if vp.h > 200.0 { vp.h } else { 900.0 }
+    let toolbar_h: f32 = 38.0
+
+    let root_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x0b0d10, 1.0)) })
+    let bar_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x12151c, 1.0)),
+        border: .Some(ui.Color.from_rgb(0x1e2430, 1.0)),
+        border_w: 1.0,
+        pad: ui.Insets.xy(10.0, 4.0),
+    })
+    let cell_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x11141a, 1.0)),
+        border: .Some(ui.Color.from_rgb(0x1e2430, 1.0)),
+        hover_border: .Some(ui.Color.from_rgb(0x3d8bfd, 1.0)),
+        border_w: 1.0,
+        radius: 6.0,
+        clip_children: true,
+    })
+    let overlay_bg = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x000000, 0.58)),
+        pad: ui.Insets.xy(8.0, 3.0),
+        radius: 4.0,
+    })
+    let cam_lbl_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD),
+        color: .Some(ui.Color.from_rgb(0xe8eef7, 1.0)),
+    })
+    let playing_st = v.style(ui.Style {
+        font: ui.Font.sized(10.0, ui.FACE_REGULAR),
+        color: .Some(ui.Color.from_rgb(0x3fb950, 1.0)),
+    })
+    let idle_st = v.style(ui.Style {
+        font: ui.Font.sized(10.0, ui.FACE_REGULAR),
+        color: .Some(ui.Color.from_rgb(0x9aa7b8, 1.0)),
+    })
+    let placeholder_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+        color: .Some(ui.Color.from_rgb(0x6b7785, 1.0)),
+    })
+
+    if s.settings_open {
+        v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.CloseSettings)
+    } else {
+        v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.ClearFocus)
+        v.key(ui.KeyIn.Left, ui.Mods {}, Msg.StepDetail { delta: -1 })
+        v.key(ui.KeyIn.Right, ui.Mods {}, Msg.StepDetail { delta: 1 })
+    }
+
+    let is_detail = s.focused_cam is .Some(_) && !s.settings_open
+    let is_rec = s.rec_handle.raw != 0
+
+    v.col("root", ui.Box { h: .Fill, style: root_st }) { mut v =>
+        v.row("toolbar", ui.Box { h: .Fixed(toolbar_h), style: bar_st, gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.row("tb_left", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                for i in 0..s.cfg.layouts.len() {
+                    let kind = if i == s.cfg.active_layout { ui.kit.ButtonKind.Primary } else { ui.kit.ButtonKind.Ghost }
+                    ui.kit.button(mut v, "lay_$i", s.cfg.layouts[i].name, ui.kit.ButtonStyle { kind: kind, size: .Sm }, .Dark, Msg.SelectLayout { idx: i })
+                }
+                let conn_lbl = if s.connected { "Disconnect" } else { "Connect" }
+                let conn_kind = if s.connected { ui.kit.ButtonKind.Danger } else { ui.kit.ButtonKind.Primary }
+                ui.kit.button(mut v, "btn_conn", conn_lbl, ui.kit.ButtonStyle { kind: conn_kind, size: .Sm }, .Dark, Msg.ToggleConnect)
+                if is_detail {
+                    ui.kit.button(mut v, "btn_grid", "Grid (Esc)", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, .Dark, Msg.ClearFocus)
+                    ui.kit.button(mut v, "btn_snap", "Snapshot", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.TakeSnapshot)
+                    let rec_lbl = if is_rec { "Stop Rec" } else { "Rec MP4" }
+                    let rec_k = if is_rec { ui.kit.ButtonKind.Danger } else { ui.kit.ButtonKind.Secondary }
+                    ui.kit.button(mut v, "btn_rec", rec_lbl, ui.kit.ButtonStyle { kind: rec_k, size: .Sm }, .Dark, Msg.ToggleRecord)
+                    let aud_lbl = if s.detail_audio { "Audio: On" } else { "Audio: Off" }
+                    let aud_k = if s.detail_audio { ui.kit.ButtonKind.Primary } else { ui.kit.ButtonKind.Ghost }
+                    ui.kit.button(mut v, "btn_aud", aud_lbl, ui.kit.ButtonStyle { kind: aud_k, size: .Sm }, .Dark, Msg.ToggleDetailAudio)
+                    ui.kit.button(mut v, "btn_zm", "−", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, disabled: s.zoom_pct <= 100 }, .Dark, Msg.ZoomStep { delta: -50 })
+                    ui.kit.button(mut v, "btn_z0", "${s.zoom_pct}%", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, Msg.ZoomReset)
+                    ui.kit.button(mut v, "btn_zp", "+", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, disabled: s.zoom_pct >= 400 }, .Dark, Msg.ZoomStep { delta: 50 })
+                    if s.zoom_pct > 100 {
+                        ui.kit.button(mut v, "p_l", "←", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, Msg.PanStep { dx: -25, dy: 0 })
+                        ui.kit.button(mut v, "p_u", "↑", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, Msg.PanStep { dx: 0, dy: -25 })
+                        ui.kit.button(mut v, "p_d", "↓", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, Msg.PanStep { dx: 0, dy: 25 })
+                        ui.kit.button(mut v, "p_r", "→", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, Msg.PanStep { dx: 25, dy: 0 })
+                    }
+                }
+            }
+            v.row("tb_right", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                v.text("tb_status", s.status_line, idle_st)
+                let q_sub_k = if active_q != "main" { ui.kit.ButtonKind.Primary } else { ui.kit.ButtonKind.Ghost }
+                let q_main_k = if active_q == "main" { ui.kit.ButtonKind.Primary } else { ui.kit.ButtonKind.Ghost }
+                ui.kit.button(mut v, "btn_q_sub", "Sub", ui.kit.ButtonStyle { kind: q_sub_k, size: .Sm }, .Dark, Msg.SetQuality { main: false })
+                ui.kit.button(mut v, "btn_q_main", "Main", ui.kit.ButtonStyle { kind: q_main_k, size: .Sm }, .Dark, Msg.SetQuality { main: true })
+                ui.kit.button(mut v, "btn_reconn", "Reconnect", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, disabled: !s.connected }, .Dark, Msg.ReconnectAll)
+                let set_k = if s.settings_open { ui.kit.ButtonKind.Primary } else { ui.kit.ButtonKind.Secondary }
+                ui.kit.button(mut v, "btn_set", "Settings", ui.kit.ButtonStyle { kind: set_k, size: .Sm }, .Dark, if s.settings_open { Msg.CloseSettings } else { Msg.OpenSettings })
+                ui.kit.button(mut v, "btn_quit", "Quit", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, Msg.Quit)
+            }
+        }
+
+        if s.settings_open {
+            draw_settings(s, mut v)
+            return
+        }
+
+        let grid_w = win_w - 8.0
+        let grid_h = win_h - toolbar_h - 8.0
+
+        if !s.connected {
+            v.col("disc_wrap", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
+                v.text("disc_t", "CCTV Lite — Disconnected", cam_lbl_st)
+                v.text("disc_s", "${lay.name} · ${s.cfg.cameras.len()} cameras · $active_q stream", idle_st)
+                v.row("disc_btns", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
+                    ui.kit.button(mut v, "b_c_big", "Connect", ui.kit.ButtonStyle { kind: .Primary }, .Dark, Msg.ToggleConnect)
+                    ui.kit.button(mut v, "b_s_big", "Settings", ui.kit.ButtonStyle { kind: .Secondary }, .Dark, Msg.OpenSettings)
+                }
+            }
+        } else if cctv_lite.config.needs_setup(s.cfg) {
+            v.col("setup_wrap", ui.Box { h: .Fill, pad: ui.Insets.all(24.0), gap: 12.0 }) { mut v =>
+                ui.kit.callout(
+                    mut v,
+                    "need_setup",
+                    .Warn,
+                    "Configuration Required",
+                    "Open Settings to configure your NVR host, credentials, and cameras.",
+                    .Dark,
+                )
+                ui.kit.button(mut v, "b_setup_open", "Open Settings", ui.kit.ButtonStyle { kind: .Primary }, .Dark, Msg.OpenSettings)
+            }
+        } else if s.focused_cam is .Some(_) && !s.slots.is_empty() {
+            let slot = s.slots[0]
+            let cam_name = if slot.cam_idx < s.cfg.cameras.len() { s.cfg.cameras[slot.cam_idx].name } else { "Camera" }
+            v.stack("detail_cell", ui.Box { w: .Fixed(grid_w), h: .Fixed(grid_h), style: cell_st }) { mut v =>
+                v.on_click(Msg.ClearFocus)
+                if !slot.image_id.is_none() {
+                    v.image("detail_vid", ui.Size.new(grid_w, grid_h), slot.image_id)
+                } else {
+                    v.col("detail_ph", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                        v.text("detail_wait", "Connecting $cam_name (main stream)...", placeholder_st)
+                    }
+                }
+                v.col("detail_ov", ui.Box { w: .Hug, h: .Hug, style: overlay_bg, gap: 2.0 }) { mut v =>
+                    let z_txt = if s.zoom_pct > 100 { " · Zoom ${s.zoom_pct}%" } else { "" }
+                    v.text("detail_name", "$cam_name$z_txt (click / Esc = grid · ← / → = prev/next)", cam_lbl_st)
+                    let st_lbl = if slot.last_seq > 0 { "playing · ${slot.width}×${slot.height} · ${slot.fps} fps" } else { "connecting..." }
+                    v.text("detail_st", st_lbl, if slot.last_seq > 0 { playing_st } else { idle_st })
+                }
+            }
+        } else {
+            let cols = if lay.cols == 0 { 1 } else { lay.cols }
+            let rows = if lay.rows == 0 { 1 } else { lay.rows }
+            let gap: f32 = 4.0
+            let tile_w = (grid_w - (gap * (cols - 1).to_f32())) / cols.to_f32()
+            let tile_h = (grid_h - (gap * (rows - 1).to_f32())) / rows.to_f32()
+
+            v.col("grid_wrap", ui.Box { h: .Fill, pad: ui.Insets.all(4.0), gap: gap }) { mut v =>
+                for r_i in 0..rows {
+                    v.row("grid_r_$r_i", ui.Box { h: .Fixed(tile_h), gap: gap }) { mut v =>
+                        for c_i in 0..cols {
+                            let idx = r_i * cols + c_i
+                            if idx >= s.slots.len() {
+                                v.col("empty_$idx", ui.Box { w: .Fixed(tile_w), h: .Fixed(tile_h), style: cell_st }) { mut _v => () }
+                                continue
+                            }
+                            let slot = s.slots[idx]
+                            let cam_name = if slot.cam_idx < s.cfg.cameras.len() { s.cfg.cameras[slot.cam_idx].name } else { "Cam" }
+                            v.stack("cell_$idx", ui.Box { w: .Fixed(tile_w), h: .Fixed(tile_h), style: cell_st }) { mut v =>
+                                v.on_click(Msg.SelectCamera { idx: slot.cam_idx })
+                                if !slot.image_id.is_none() {
+                                    v.image("vid_$idx", ui.Size.new(tile_w, tile_h), slot.image_id)
+                                } else {
+                                    v.col("ph_$idx", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                                        v.text("pht_$idx", "$cam_name · connecting...", placeholder_st)
+                                    }
+                                }
+                                if s.cfg.ui.show_labels {
+                                    v.col("ov_$idx", ui.Box { w: .Hug, h: .Hug, style: overlay_bg, gap: 1.0 }) { mut v =>
+                                        v.text("ov_n_$idx", cam_name, cam_lbl_st)
+                                        let st_txt = if slot.last_seq > 0 { "playing" } else { "connecting" }
+                                        v.text("ov_s_$idx", st_txt, if slot.last_seq > 0 { playing_st } else { idle_st })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn run_gui(move cfg: cctv_lite.config.Config, cfg_path: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, ui.WindowHost, cctv_lite.player.GstShim } {
+    let win_w = if cfg.ui.window_width > 300 { cfg.ui.window_width.to_f32() } else { 1600.0 }
+    let win_h = if cfg.ui.window_height > 200 { cfg.ui.window_height.to_f32() } else { 900.0 }
+    let vpn_name = cfg.vpn_connection.clone()
+    let started_vpn_name = ""
+    if !vpn_name.is_empty() && !cctv_lite.vpn.is_vpn_active(vpn_name) {
+        let vr = cctv_lite.vpn.set_vpn_state(vpn_name, true)
+        if vr.0 { started_vpn_name = vpn_name.clone() }
+    }
+
+    let _init = cctv_lite.player.GstShim.init()
+    let init_draft = draft_from_cfg(cfg)
+    let state = ViewerState {
+        cfg: move cfg,
+        cfg_path: cfg_path.clone(),
+        connected: true,
+        started_vpn: started_vpn_name,
+        draft: init_draft,
+    }
+    open_active_slots(mut state)
+
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer {
+        stop_active_recording(mut state)
+        close_all_slots(mut state)
+        r.close()
+        if !state.started_vpn.is_empty() && state.cfg.vpn_disconnect_on_close {
+            let _ = cctv_lite.vpn.set_vpn_state(state.started_vpn, false)
+        }
+    }
+
+    while r.next(
+        mut state,
+        { _s, mut sh =>
+            sh.window(ui.app.MAIN, "CCTV Lite", win_w, win_h)
+            sh.every("video_tick", std.time.Duration { ns: 33_333_333 }, Msg.FrameTick)
+        },
+        { _id, s, mut v => draw(s, mut v) },
+        { mut s, move msg, mut cmds =>
+            match msg {
+                .FrameTick => s.tick_count += 1,
+                .SelectLayout { idx } => {
+                    if idx < s.cfg.layouts.len() {
+                        stop_active_recording(mut s)
+                        s.cfg.active_layout = idx
+                        s.focused_cam = .None
+                        s.quality_override = .None
+                        s.zoom_pct = 100
+                        s.pan_x = 0
+                        s.pan_y = 0
+                        let _sv = cctv_lite.config.save_config(s.cfg, s.cfg_path)
+                        open_active_slots(mut s)
+                    }
+                },
+                .SelectCamera { idx } => {
+                    stop_active_recording(mut s)
+                    s.focused_cam = .Some(idx)
+                    s.quality_override = .Some("main")
+                    s.zoom_pct = 100
+                    s.pan_x = 0
+                    s.pan_y = 0
+                    open_active_slots(mut s)
+                },
+                .StepDetail { delta } => {
+                    if s.focused_cam is .Some(cur_ci) && s.cfg.cameras.len() > 1 {
+                        stop_active_recording(mut s)
+                        let enabled_idxs: Vec<u64> = []
+                        let lay = cctv_lite.config.active_layout(s.cfg)
+                        for cid in lay.cameras {
+                            for i in 0..s.cfg.cameras.len() {
+                                if s.cfg.cameras[i].id == cid && s.cfg.cameras[i].enabled {
+                                    enabled_idxs.push(i)
+                                    break
+                                }
+                            }
+                        }
+                        if enabled_idxs.len() > 1 {
+                            let pos: i64 = 0
+                            for k in 0..enabled_idxs.len() {
+                                if enabled_idxs[k] == cur_ci { pos = k.to_i64(); break }
+                            }
+                            let n = enabled_idxs.len().to_i64()
+                            let next_pos = ((pos + delta) % n + n) % n
+                            s.focused_cam = .Some(enabled_idxs[next_pos.to_u64()])
+                            s.quality_override = .Some("main")
+                            s.zoom_pct = 100
+                            s.pan_x = 0
+                            s.pan_y = 0
+                            open_active_slots(mut s)
+                        }
+                    }
+                },
+                .ClearFocus => {
+                    stop_active_recording(mut s)
+                    s.focused_cam = .None
+                    s.quality_override = .None
+                    s.zoom_pct = 100
+                    s.pan_x = 0
+                    s.pan_y = 0
+                    open_active_slots(mut s)
+                },
+                .SetQuality { main } => {
+                    s.quality_override = .Some(if main { "main" } else { "sub" })
+                    open_active_slots(mut s)
+                },
+                .ToggleConnect => {
+                    if s.connected {
+                        stop_active_recording(mut s)
+                        s.connected = false
+                        s.focused_cam = .None
+                        close_all_slots(mut s)
+                        if !s.started_vpn.is_empty() && s.cfg.vpn_disconnect_on_close {
+                            let _ = cctv_lite.vpn.set_vpn_state(s.started_vpn, false)
+                            s.started_vpn = ""
+                        }
+                        s.status_line = "Disconnected"
+                    } else {
+                        if !s.cfg.vpn_connection.is_empty() && !cctv_lite.vpn.is_vpn_active(s.cfg.vpn_connection) {
+                            let vr = cctv_lite.vpn.set_vpn_state(s.cfg.vpn_connection, true)
+                            if vr.0 { s.started_vpn = s.cfg.vpn_connection.clone() }
+                        }
+                        s.connected = true
+                        open_active_slots(mut s)
+                    }
+                },
+                .ToggleDetailAudio => {
+                    s.detail_audio = !s.detail_audio
+                    if s.focused_cam is .Some(_) {
+                        open_active_slots(mut s)
+                    }
+                },
+                .ZoomStep { delta } => {
+                    let next = s.zoom_pct.to_i64() + delta
+                    s.zoom_pct = if next < 100 { 100 } else if next > 400 { 400 } else { next.to_u64() }
+                    if s.zoom_pct == 100 { s.pan_x = 0; s.pan_y = 0 }
+                },
+                .ZoomReset => {
+                    s.zoom_pct = 100
+                    s.pan_x = 0
+                    s.pan_y = 0
+                },
+                .PanStep { dx, dy } => {
+                    let nx = s.pan_x + dx
+                    let ny = s.pan_y + dy
+                    s.pan_x = if nx < -100 { -100 } else if nx > 100 { 100 } else { nx }
+                    s.pan_y = if ny < -100 { -100 } else if ny > 100 { 100 } else { ny }
+                },
+                .TakeSnapshot => {
+                    if !s.slots.is_empty() {
+                        let slot = s.slots[0]
+                        let cam_name = if slot.cam_idx < s.cfg.cameras.len() { s.cfg.cameras[slot.cam_idx].name } else { "cam" }
+                        let home = std.sys.Env.var_non_empty("HOME") ?? "/tmp"
+                        let dir = std.path.join(home, "Pictures/CCTV-Lite")
+                        let _mk: bool = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+                        let ts = std.sys.Clock.wall().ns / 1_000_000_000
+                        let out_path = std.path.join(dir, "${sanitize_filename(cam_name)}_$ts.png")
+                        if cctv_lite.player.save_snapshot_png(slot.handle, out_path) {
+                            s.status_line = "Snapshot saved: $out_path"
+                        } else {
+                            s.status_line = "Snapshot failed (wait for first frame)"
+                        }
+                    }
+                },
+                .ToggleRecord => {
+                    if s.rec_handle.raw != 0 {
+                        stop_active_recording(mut s)
+                    } else if s.focused_cam is .Some(ci) && ci < s.cfg.cameras.len() {
+                        let cam = s.cfg.cameras[ci]
+                        let url = cctv_lite.config.url_for_camera(s.cfg, cam, "main")
+                        let home = std.sys.Env.var_non_empty("HOME") ?? "/tmp"
+                        let dir = std.path.join(home, "Videos/CCTV-Lite")
+                        let _mk: bool = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+                        let ts = std.sys.Clock.wall().ns / 1_000_000_000
+                        let out_path = std.path.join(dir, "${sanitize_filename(cam.name)}_$ts.mp4")
+                        let rh = cctv_lite.player.start_recording(url, out_path, s.cfg.rtsp.protocols)
+                        if rh.raw != 0 {
+                            s.rec_handle = rh
+                            s.rec_path = out_path.clone()
+                            s.status_line = "Recording MP4 -> $out_path"
+                        } else {
+                            s.status_line = "Failed to start MP4 recorder"
+                        }
+                    }
+                },
+                .SyncNames => {
+                    let res = cctv_lite.nvr.sync_names(mut s.cfg)
+                    if res.0 > 0 {
+                        let _saved = cctv_lite.config.save_config(s.cfg, s.cfg_path)
+                        s.draft = draft_from_cfg(s.cfg)
+                    }
+                    s.status_line = res.1
+                },
+                .ReconnectAll => open_active_slots(mut s),
+                .OpenSettings => {
+                    s.draft = draft_from_cfg(s.cfg)
+                    s.settings_open = true
+                },
+                .CloseSettings => s.settings_open = false,
+                .SelectSettingsTab { idx } => {
+                    flush_layout_fields(mut s.draft)
+                    s.settings_tab = settings_tab_from_idx(idx)
+                },
+                .EditHost { val } => s.draft.host = val,
+                .EditPort { val } => s.draft.port = val,
+                .EditHttpHost { val } => s.draft.http_host = val,
+                .EditHttpPort { val } => s.draft.http_port = val,
+                .SetHttpScheme { https } => s.draft.http_scheme = if https { "https" } else { "http" },
+                .EditUser { val } => s.draft.user = val,
+                .EditPassword { val } => s.draft.password = val,
+                .EditPathTemplate { val } => s.draft.path_template = val,
+                .EditVpn { val } => s.draft.vpn_connection = val,
+                .ToggleVpnDisconnect => s.draft.vpn_disconnect_on_close = !s.draft.vpn_disconnect_on_close,
+                .EditLatency { val } => s.draft.latency_ms = val,
+                .EditStagger { val } => s.draft.stagger_ms = val,
+                .EditReconnectDelay { val } => s.draft.reconnect_delay_s = val,
+                .SetProtocol { idx } => {
+                    s.draft.protocols = match idx {
+                        0 => "tcp",
+                        1 => "udp",
+                        2 => "udp-mcast",
+                        _ => "http",
+                    }
+                },
+                .ToggleDropLatency => s.draft.drop_on_latency = !s.draft.drop_on_latency,
+                .ToggleMuteAudio => s.draft.mute_audio = !s.draft.mute_audio,
+                .ToggleHwDecode => s.draft.use_hardware_decode = !s.draft.use_hardware_decode,
+                .ToggleShowLabels => s.draft.show_labels = !s.draft.show_labels,
+                .TogglePauseUnmap => s.draft.pause_when_unmapped = !s.draft.pause_when_unmapped,
+                .ToggleDark => s.draft.dark = !s.draft.dark,
+                .EditWinWidth { val } => s.draft.window_width = val,
+                .EditWinHeight { val } => s.draft.window_height = val,
+                .MoveCamOrder { idx, delta } => {
+                    let j = idx.to_i64() + delta
+                    if j >= 0 && j.to_u64() < s.draft.cameras.len() && idx < s.draft.cameras.len() {
+                        let ju = j.to_u64()
+                        let a = s.draft.cameras[idx].clone()
+                        let b = s.draft.cameras[ju].clone()
+                        s.draft.cameras[idx] = b
+                        s.draft.cameras[ju] = a
+                    }
+                },
+                .SortCamOrder { by_name } => {
+                    if by_name {
+                        s.draft.cameras.sort_by { a, b =>
+                            std.text.ascii_lower_str(a.name).cmp(std.text.ascii_lower_str(b.name))
+                        }
+                    } else {
+                        s.draft.cameras.sort_by { a, b => a.channel_main.cmp(b.channel_main) }
+                    }
+                },
+                .EditCamName { idx, val } => {
+                    if idx < s.draft.cameras.len() {
+                        s.draft.cameras[idx].name = val
+                    }
+                },
+                .ToggleCamEnabled { idx } => {
+                    if idx < s.draft.cameras.len() {
+                        s.draft.cameras[idx].enabled = !s.draft.cameras[idx].enabled
+                    }
+                },
+                .SelectDraftLayout { idx } => {
+                    flush_layout_fields(mut s.draft)
+                    if idx < s.draft.layouts.len() {
+                        s.draft.edit_layout_idx = idx
+                        load_layout_fields(mut s.draft)
+                    }
+                },
+                .AddDraftLayout => {
+                    flush_layout_fields(mut s.draft)
+                    let default_cids: Vec<str> = []
+                    let cap = if s.draft.cameras.len() < 4 { s.draft.cameras.len() } else { 4 }
+                    for i in 0..cap {
+                        default_cids.push(s.draft.cameras[i].id.clone())
+                    }
+                    let n = s.draft.layouts.len() + 1
+                    s.draft.layouts.push(cctv_lite.config.Layout {
+                        name: "Custom $n (2×2)",
+                        cols: 2,
+                        rows: 2,
+                        quality: "sub",
+                        cameras: default_cids,
+                    })
+                    s.draft.edit_layout_idx = s.draft.layouts.len() - 1
+                    load_layout_fields(mut s.draft)
+                },
+                .DeleteDraftLayout { idx } => {
+                    if s.draft.layouts.len() > 1 && idx < s.draft.layouts.len() {
+                        let kept: Vec<cctv_lite.config.Layout> = []
+                        for i in 0..s.draft.layouts.len() {
+                            if i != idx { kept.push(s.draft.layouts[i].clone()) }
+                        }
+                        s.draft.layouts = kept
+                        s.draft.edit_layout_idx = 0
+                        load_layout_fields(mut s.draft)
+                    }
+                },
+                .EditLayoutName { val } => s.draft.lay_name_text = val,
+                .EditLayoutCols { val } => s.draft.lay_cols_text = val,
+                .EditLayoutRows { val } => s.draft.lay_rows_text = val,
+                .SetLayoutQuality { main } => {
+                    if s.draft.edit_layout_idx < s.draft.layouts.len() {
+                        s.draft.layouts[s.draft.edit_layout_idx].quality = if main { "main" } else { "sub" }
+                    }
+                },
+                .ToggleLayoutCamera { cid } => {
+                    if s.draft.edit_layout_idx < s.draft.layouts.len() {
+                        let cur = s.draft.layouts[s.draft.edit_layout_idx].cameras.clone()
+                        if cur.contains(cid) {
+                            let next: Vec<str> = []
+                            for x in cur {
+                                if x != cid { next.push(x.clone()) }
+                            }
+                            s.draft.layouts[s.draft.edit_layout_idx].cameras = next
+                        } else {
+                            cur.push(cid)
+                            s.draft.layouts[s.draft.edit_layout_idx].cameras = cur
+                        }
+                    }
+                },
+                .SaveSettings { reconnect } => {
+                    apply_draft_to_cfg(mut s.draft, mut s.cfg)
+                    if cctv_lite.config.save_config(s.cfg, s.cfg_path) {
+                        s.settings_open = false
+                        if reconnect && s.connected {
+                            open_active_slots(mut s)
+                        }
+                        s.status_line = "Settings saved to ${s.cfg_path}"
+                    } else {
+                        s.status_line = "Failed to save ${s.cfg_path}"
+                    }
+                },
+                .Quit => cmds.quit(),
+            }
+        },
+    ) {
+        poll_and_upload_frames(mut state, mut r)
+    }
+    0u8
+}

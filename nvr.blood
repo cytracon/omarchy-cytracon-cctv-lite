@@ -1,0 +1,196 @@
+namespace cctv_lite.nvr
+
+priv fn bytes_to_str(b: [u8]) -> str {
+    std.text.from_utf8_slice(b) catch { std.Malformed { .. } => "invalid" }
+}
+
+priv fn local_tag_lower(buf: [u8], tok: xml.Token) -> str {
+    let raw = bytes_to_str(buf[tok.local_start..tok.name_end])
+    std.text.ascii_lower_str(raw.trim())
+}
+
+/// Parse Hikvision ISAPI XML into channel_index -> camera name using Blood's `xml.Scanner`.
+pub fn parse_channel_names(xml_text: str) -> Map<u64, str> {
+    let names = Map.new<u64, str>()
+    let sc = xml.Scanner.new()
+    sc.push(std.bytes.of_str(xml_text).view_of())
+    sc.finish()
+
+    let in_channel = false
+    let cur_tag = ""
+    let cur_id: Option<u64> = .None
+    let cur_name = ""
+
+    loop {
+        let step = sc.next() catch {
+            xml.Error.Malformed { .. }
+            | xml.Error.Truncated { .. }
+            | xml.Error.TooLarge { .. }
+            | xml.Error.TooManyAttributes { .. }
+            | xml.Error.WrongState { .. } => break,
+        }
+        match step {
+            .Eof | .NeedMore => break,
+            .Token { token } => {
+                let buf = sc.buffer()
+                match token.kind {
+                    .StartTag => {
+                        let tag = local_tag_lower(buf, token)
+                        if tag == "inputproxychannel"
+                            || tag == "videoinputchannel"
+                            || tag == "streamingchannel"
+                            || tag == "inputproxychannelstatus"
+                            || tag == "channel"
+                        {
+                            in_channel = true
+                            cur_id = .None
+                            cur_name = ""
+                        } else if in_channel {
+                            cur_tag = tag
+                        }
+                    },
+                    .Text => {
+                        if in_channel && !cur_tag.is_empty() {
+                            let val = xml.decode(buf[token.body_start..token.body_end]).trim()
+                            if cur_tag == "id" || cur_tag == "channelid" || cur_tag == "videoid" {
+                                let n = std.num.parse_u64(val) catch {
+                                    std.Malformed { .. } => 0,
+                                    std.Overflow => 0,
+                                }
+                                if n > 0 {
+                                    cur_id = .Some(if n >= 100 { n / 100 } else { n })
+                                }
+                            } else if cur_tag == "name" || cur_tag == "channelname" || cur_tag == "srcname" {
+                                if !val.is_empty() {
+                                    cur_name = val
+                                }
+                            }
+                        }
+                    },
+                    .EndTag => {
+                        let tag = local_tag_lower(buf, token)
+                        if tag == "inputproxychannel"
+                            || tag == "videoinputchannel"
+                            || tag == "streamingchannel"
+                            || tag == "inputproxychannelstatus"
+                            || tag == "channel"
+                        {
+                            if cur_id is .Some(cid) && !cur_name.is_empty() {
+                                let prev = names.lookup(cid) ?? ""
+                                if prev.is_empty() || cur_name.len() > prev.len() {
+                                    names.insert(cid, cur_name.clone())
+                                }
+                            }
+                            in_channel = false
+                            cur_tag = ""
+                            cur_id = .None
+                            cur_name = ""
+                        } else if tag == cur_tag {
+                            cur_tag = ""
+                        }
+                    },
+                    _ => (),
+                }
+            },
+        }
+    }
+    names
+}
+
+pub fn apply_names(mut cfg: cctv_lite.config.Config, names: Map<u64, str>) -> u64 {
+    let updated: u64 = 0
+    for cam in mut cfg.cameras {
+        let ch = cam.channel_main
+        let num = if ch >= 100 { ch / 100 } else { ch }
+        if names.lookup(num) is .Some(new_name) {
+            if !new_name.is_empty() && cam.name != new_name {
+                cam.name = new_name
+                updated += 1
+            }
+        }
+    }
+    updated
+}
+
+/// Fetch ISAPI channel names from the NVR via `curl --anyauth` (Digest + Basic).
+/// Passes credentials via a temporary config file so they never appear in `ps`.
+pub fn sync_names(mut cfg: cctv_lite.config.Config) -> (u64, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let host = if !cfg.http_host.trim().is_empty() { cfg.http_host.trim() } else { cfg.host.trim() }
+    if host.is_empty() {
+        return (0, "NVR-Namen nicht erreichbar (kein Host konfiguriert)")
+    }
+    let curl = std.sys.which("curl", .AllowScripts)
+    let .Some(bin) = curl else {
+        return (0, "NVR-Namen nicht erreichbar (curl fehlt)")
+    }
+    let scheme = if cfg.http_scheme.trim().is_empty() { "http" } else { cfg.http_scheme.trim() }
+    let port = if cfg.http_port == 0 { 80 } else { cfg.http_port }
+    let paths = [
+        "/ISAPI/ContentMgmt/InputProxy/channels",
+        "/ISAPI/System/Video/inputs/channels",
+        "/ISAPI/ContentMgmt/InputProxy/channels/status",
+        "/ISAPI/Streaming/channels",
+    ]
+    let auth_tmp = "/tmp/cctv-lite-isapi-auth.cfg"
+    let auth_body = "user = \"${cfg.user}:${cfg.password}\"\n"
+    let _wrote: bool = try {
+        std.sys.write_text(auth_tmp, auth_body)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    defer {
+        let _rm: bool = try {
+            std.sys.Fs.remove(auth_tmp)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+
+    for path in paths {
+        let url = "$scheme://$host:$port$path"
+        let cmd = std.sys.command(bin)
+        std.sys.arg(mut cmd, "-fsSLk")
+        std.sys.arg(mut cmd, "--anyauth")
+        std.sys.arg(mut cmd, "--max-time")
+        std.sys.arg(mut cmd, "5")
+        std.sys.arg(mut cmd, "-K")
+        std.sys.arg(mut cmd, auth_tmp)
+        std.sys.arg(mut cmd, url)
+        std.sys.timeout(mut cmd, 8_000_000_000)
+        let out = try {
+            std.sys.Process.run_status(cmd)?
+        } catch {
+            std.sys.IoError { .. } => continue,
+        }
+        let body = out.stdout.trim()
+        if body.starts_with("<") {
+            let names = parse_channel_names(body)
+            if names.len() > 0 {
+                let n = apply_names(mut cfg, names)
+                return (n, "$n Name(n) von $url")
+            }
+        }
+    }
+    (0, "NVR-Namen nicht erreichbar ($scheme://$host:$port)")
+}
+
+test "parse_channel_names extracts Hikvision ISAPI channels" {
+    let sample = """
+<?xml version="1.0" encoding="UTF-8"?>
+<InputProxyChannelList xmlns="http://www.hikvision.com/ver20/XMLSchema">
+  <InputProxyChannel>
+    <id>1</id>
+    <name>Front Door</name>
+  </InputProxyChannel>
+  <InputProxyChannel>
+    <id>201</id>
+    <name>Driveway</name>
+  </InputProxyChannel>
+</InputProxyChannelList>
+"""
+    let names = parse_channel_names(sample)
+    assert (names.lookup(1) ?? "") == "Front Door"
+    assert (names.lookup(2) ?? "") == "Driveway"
+}

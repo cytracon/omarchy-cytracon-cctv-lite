@@ -1,0 +1,450 @@
+namespace cctv_lite.config
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct Camera {
+    pub id: str
+    pub name: str
+    pub channel_main: u64
+    pub channel_sub: u64
+    pub enabled: bool = true
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct Layout {
+    pub name: str
+    pub cols: u64 = 1
+    pub rows: u64 = 1
+    pub quality: str = "sub"
+    pub cameras: Vec<str> = []
+}
+
+@derive(std.Eq, std.Show)
+pub struct RtspConfig {
+    pub latency_ms: u64 = 120
+    pub protocols: str = "tcp"
+    pub drop_on_latency: bool = true
+    pub timeout_us: u64 = 5_000_000
+    pub reconnect_delay_s: f64 = 3.0
+    pub stagger_ms: u64 = 250
+    pub detail_switch_delay_ms: u64 = 500
+    pub use_hardware_decode: bool = true
+    pub mute_audio: bool = true
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct UiConfig {
+    pub window_width: u64 = 1600
+    pub window_height: u64 = 900
+    pub show_labels: bool = true
+    pub pause_when_unmapped: bool = true
+    pub dark: bool = true
+}
+
+@derive(std.Eq, std.Show)
+pub struct Config {
+    pub host: str = ""
+    pub port: u64 = 554
+    pub http_host: str = ""
+    pub http_port: u64 = 80
+    pub http_scheme: str = "http"
+    pub user: str = ""
+    pub password: str = ""
+    pub path_template: str = "/ISAPI/Streaming/channels/{channel}"
+    pub vpn_connection: str = ""
+    pub vpn_disconnect_on_close: bool = true
+    pub rtsp: RtspConfig = RtspConfig {}
+    pub ui: UiConfig = UiConfig {}
+    pub cameras: Vec<Camera> = []
+    pub layouts: Vec<Layout> = []
+    pub active_layout: u64 = 0
+}
+
+/// Exact JSON schema consumed by io.github.cytracon.cctv-lite/Model.js (no secrets).
+@derive(std.Eq, std.Show, std.Json)
+pub struct StatusPayload {
+    pub version: str
+    pub configured: bool
+    pub cameras: u64
+    pub enabled_cameras: u64
+    pub layout: str
+    pub grid: str
+    pub quality: str
+}
+
+pub fn default_config() -> Config {
+    Config {
+        layouts: [
+            Layout {
+                name: "All 4×4 (sub)",
+                cols: 4,
+                rows: 4,
+                quality: "sub",
+                cameras: [],
+            },
+        ],
+    }
+}
+
+pub fn default_config_path() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var_non_empty("HOME") ?? "/tmp"
+    let cfg = std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? std.path.join(home, ".config")
+    std.path.join(cfg, "cctv-lite/config.yaml")
+}
+
+pub fn needs_setup(cfg: Config) -> bool {
+    cfg.host.trim().is_empty() || cfg.cameras.is_empty()
+}
+
+pub fn active_layout(cfg: Config) -> Layout {
+    if cfg.layouts.is_empty() {
+        return Layout { name: "Empty", cols: 1, rows: 1, quality: "sub", cameras: [] }
+    }
+    let idx = if cfg.active_layout < cfg.layouts.len() {
+        cfg.active_layout
+    } else {
+        cfg.layouts.len() - 1
+    }
+    cfg.layouts[idx].clone()
+}
+
+pub fn status_payload(ver: str, cfg: Config) -> StatusPayload {
+    let lay = active_layout(cfg)
+    let enabled: u64 = 0
+    for c in cfg.cameras {
+        if c.enabled {
+            enabled += 1
+        }
+    }
+    StatusPayload {
+        version: ver.clone(),
+        configured: !needs_setup(cfg),
+        cameras: cfg.cameras.len(),
+        enabled_cameras: enabled,
+        layout: lay.name.clone(),
+        grid: "${lay.cols}×${lay.rows}",
+        quality: lay.quality.clone(),
+    }
+}
+
+priv fn percent_encode(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let hex = "0123456789ABCDEF"
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let unreserved = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '_'
+            || b == '.'
+            || b == '~'
+        if unreserved {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((b / 16).to_u64()))
+            out.push_byte(hex.byte((b % 16).to_u64()))
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn build_rtsp_url(cfg: Config, channel: u64) -> str {
+    let host = if cfg.host.trim().is_empty() { "127.0.0.1" } else { cfg.host.trim() }
+    let port = if cfg.port == 0 { 554 } else { cfg.port }
+    let tmpl = if cfg.path_template.is_empty() {
+        "/ISAPI/Streaming/channels/{channel}"
+    } else {
+        cfg.path_template.clone()
+    }
+    let path = tmpl.replace("{channel}", "$channel")
+    let norm_path = if path.starts_with("/") { path } else { "/$path" }
+    if !cfg.user.is_empty() {
+        let u = percent_encode(cfg.user)
+        let p = percent_encode(cfg.password)
+        return "rtsp://$u:$p@$host:$port$norm_path"
+    }
+    "rtsp://$host:$port$norm_path"
+}
+
+pub fn url_for_camera(cfg: Config, cam: Camera, quality: str) -> str {
+    let ch = if quality == "main" { cam.channel_main } else { cam.channel_sub }
+    build_rtsp_url(cfg, ch)
+}
+
+priv fn yaml_str(doc: yaml.Doc, parent: yaml.NodeId, key: str, fallback: str) -> str {
+    let .Some(nid) = doc.get(parent, key) else { return fallback.clone() }
+    doc.as_str(nid) ?? fallback.clone()
+}
+
+priv fn yaml_u64(doc: yaml.Doc, parent: yaml.NodeId, key: str, fallback: u64) -> u64 {
+    let .Some(nid) = doc.get(parent, key) else { return fallback }
+    let .Some(s) = doc.as_str(nid) else { return fallback }
+    std.num.parse_u64(s.trim()) catch {
+        std.Malformed { .. } => fallback,
+        std.Overflow => fallback,
+    }
+}
+
+priv fn yaml_f64(doc: yaml.Doc, parent: yaml.NodeId, key: str, fallback: f64) -> f64 {
+    let .Some(nid) = doc.get(parent, key) else { return fallback }
+    let .Some(s) = doc.as_str(nid) else { return fallback }
+    std.num.parse_f64(s.trim()) catch {
+        std.Malformed { .. } => fallback,
+    }
+}
+
+priv fn yaml_bool(doc: yaml.Doc, parent: yaml.NodeId, key: str, fallback: bool) -> bool {
+    let .Some(nid) = doc.get(parent, key) else { return fallback }
+    let .Some(s) = doc.as_str(nid) else { return fallback }
+    match std.text.ascii_lower_str(s.trim()) {
+        "true" | "yes" | "1" => true,
+        "false" | "no" | "0" => false,
+        _ => fallback,
+    }
+}
+
+pub fn parse_yaml(text: str) -> Config {
+    let cfg = default_config()
+    if text.trim().is_empty() {
+        return cfg
+    }
+    let doc = yaml.Doc.parse(text) catch {
+        yaml.Error { .. } => return cfg,
+    }
+    let .Some(root) = doc.doc_root(0) else { return cfg }
+
+    cfg.host = yaml_str(doc, root, "host", cfg.host)
+    cfg.port = yaml_u64(doc, root, "port", cfg.port)
+    cfg.http_host = yaml_str(doc, root, "http_host", cfg.http_host)
+    cfg.http_port = yaml_u64(doc, root, "http_port", cfg.http_port)
+    cfg.http_scheme = yaml_str(doc, root, "http_scheme", cfg.http_scheme)
+    cfg.user = yaml_str(doc, root, "user", cfg.user)
+    cfg.password = yaml_str(doc, root, "password", cfg.password)
+    cfg.path_template = yaml_str(doc, root, "path_template", cfg.path_template)
+    cfg.vpn_connection = yaml_str(doc, root, "vpn_connection", cfg.vpn_connection)
+    cfg.vpn_disconnect_on_close = yaml_bool(doc, root, "vpn_disconnect_on_close", cfg.vpn_disconnect_on_close)
+    cfg.active_layout = yaml_u64(doc, root, "active_layout", cfg.active_layout)
+
+    if doc.get(root, "rtsp") is .Some(rn) {
+        cfg.rtsp.latency_ms = yaml_u64(doc, rn, "latency_ms", cfg.rtsp.latency_ms)
+        cfg.rtsp.protocols = yaml_str(doc, rn, "protocols", cfg.rtsp.protocols)
+        cfg.rtsp.drop_on_latency = yaml_bool(doc, rn, "drop_on_latency", cfg.rtsp.drop_on_latency)
+        cfg.rtsp.timeout_us = yaml_u64(doc, rn, "timeout_us", cfg.rtsp.timeout_us)
+        cfg.rtsp.reconnect_delay_s = yaml_f64(doc, rn, "reconnect_delay_s", cfg.rtsp.reconnect_delay_s)
+        cfg.rtsp.stagger_ms = yaml_u64(doc, rn, "stagger_ms", cfg.rtsp.stagger_ms)
+        cfg.rtsp.detail_switch_delay_ms = yaml_u64(doc, rn, "detail_switch_delay_ms", cfg.rtsp.detail_switch_delay_ms)
+        cfg.rtsp.use_hardware_decode = yaml_bool(doc, rn, "use_hardware_decode", cfg.rtsp.use_hardware_decode)
+        cfg.rtsp.mute_audio = yaml_bool(doc, rn, "mute_audio", cfg.rtsp.mute_audio)
+    }
+
+    if doc.get(root, "ui") is .Some(un) {
+        cfg.ui.window_width = yaml_u64(doc, un, "window_width", cfg.ui.window_width)
+        cfg.ui.window_height = yaml_u64(doc, un, "window_height", cfg.ui.window_height)
+        cfg.ui.show_labels = yaml_bool(doc, un, "show_labels", cfg.ui.show_labels)
+        cfg.ui.pause_when_unmapped = yaml_bool(doc, un, "pause_when_unmapped", cfg.ui.pause_when_unmapped)
+        cfg.ui.dark = yaml_bool(doc, un, "dark", cfg.ui.dark)
+    }
+
+    if doc.get(root, "cameras") is .Some(cams_node) {
+        let cams: Vec<Camera> = []
+        let n = doc.child_count(cams_node)
+        for i in 0..n {
+            let .Some(cn) = doc.at(cams_node, i) else { continue }
+            let id = yaml_str(doc, cn, "id", "")
+            if id.is_empty() {
+                continue
+            }
+            let ch_main = yaml_u64(doc, cn, "channel_main", 101)
+            let ch_sub = yaml_u64(doc, cn, "channel_sub", ch_main)
+            let name = yaml_str(doc, cn, "name", id)
+            let en = yaml_bool(doc, cn, "enabled", true)
+            cams.push(Camera {
+                id: id,
+                name: name,
+                channel_main: ch_main,
+                channel_sub: ch_sub,
+                enabled: en,
+            })
+        }
+        cfg.cameras = cams
+    }
+
+    if doc.get(root, "layouts") is .Some(lays_node) {
+        let lays: Vec<Layout> = []
+        let n = doc.child_count(lays_node)
+        for i in 0..n {
+            let .Some(ln) = doc.at(lays_node, i) else { continue }
+            let name = yaml_str(doc, ln, "name", "Layout")
+            let cols = yaml_u64(doc, ln, "cols", 1)
+            let rows = yaml_u64(doc, ln, "rows", 1)
+            let qraw = std.text.ascii_lower_str(yaml_str(doc, ln, "quality", "sub"))
+            let quality = if qraw == "main" { "main" } else { "sub" }
+            let cids: Vec<str> = []
+            if doc.get(ln, "cameras") is .Some(lc) {
+                let cn = doc.child_count(lc)
+                for j in 0..cn {
+                    let .Some(item) = doc.at(lc, j) else { continue }
+                    if doc.as_str(item) is .Some(cid) {
+                        cids.push(move cid)
+                    }
+                }
+            }
+            lays.push(Layout {
+                name: name,
+                cols: if cols == 0 { 1 } else { cols },
+                rows: if rows == 0 { 1 } else { rows },
+                quality: quality,
+                cameras: cids,
+            })
+        }
+        if !lays.is_empty() {
+            cfg.layouts = lays
+        }
+    }
+
+    cfg
+}
+
+pub fn load_config(path: str) -> Config needs { std.sys.Fs } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return default_config(),
+        std.Malformed { .. } => return default_config(),
+    }
+    parse_yaml(text)
+}
+
+priv fn yaml_quote(s: str) -> str {
+    let escaped = s.replace("\\", "\\\\").replace("\"", "\\\"")
+    "\"$escaped\""
+}
+
+pub fn serialize_yaml(cfg: Config) -> str {
+    let lines: Vec<str> = [
+        "host: ${yaml_quote(cfg.host)}",
+        "port: ${cfg.port}",
+        "http_host: ${yaml_quote(cfg.http_host)}",
+        "http_port: ${cfg.http_port}",
+        "http_scheme: ${yaml_quote(cfg.http_scheme)}",
+        "user: ${yaml_quote(cfg.user)}",
+        "password: ${yaml_quote(cfg.password)}",
+        "path_template: ${yaml_quote(cfg.path_template)}",
+        "vpn_connection: ${yaml_quote(cfg.vpn_connection)}",
+        "vpn_disconnect_on_close: ${cfg.vpn_disconnect_on_close}",
+        "rtsp:",
+        "  latency_ms: ${cfg.rtsp.latency_ms}",
+        "  protocols: ${yaml_quote(cfg.rtsp.protocols)}",
+        "  drop_on_latency: ${cfg.rtsp.drop_on_latency}",
+        "  timeout_us: ${cfg.rtsp.timeout_us}",
+        "  reconnect_delay_s: ${cfg.rtsp.reconnect_delay_s}",
+        "  stagger_ms: ${cfg.rtsp.stagger_ms}",
+        "  detail_switch_delay_ms: ${cfg.rtsp.detail_switch_delay_ms}",
+        "  use_hardware_decode: ${cfg.rtsp.use_hardware_decode}",
+        "  mute_audio: ${cfg.rtsp.mute_audio}",
+        "ui:",
+        "  window_width: ${cfg.ui.window_width}",
+        "  window_height: ${cfg.ui.window_height}",
+        "  show_labels: ${cfg.ui.show_labels}",
+        "  pause_when_unmapped: ${cfg.ui.pause_when_unmapped}",
+        "  dark: ${cfg.ui.dark}",
+        "cameras:",
+    ]
+    for c in cfg.cameras {
+        lines.push("  - id: ${yaml_quote(c.id)}")
+        lines.push("    name: ${yaml_quote(c.name)}")
+        lines.push("    channel_main: ${c.channel_main}")
+        lines.push("    channel_sub: ${c.channel_sub}")
+        lines.push("    enabled: ${c.enabled}")
+    }
+    lines.push("layouts:")
+    for l in cfg.layouts {
+        lines.push("  - name: ${yaml_quote(l.name)}")
+        lines.push("    cols: ${l.cols}")
+        lines.push("    rows: ${l.rows}")
+        lines.push("    quality: ${yaml_quote(l.quality)}")
+        lines.push("    cameras:")
+        for cid in l.cameras {
+            lines.push("      - ${yaml_quote(cid)}")
+        }
+    }
+    lines.push("active_layout: ${cfg.active_layout}")
+    "${std.text.join(lines, "\n")}\n"
+}
+
+pub fn save_config(cfg: Config, path: str) -> bool needs { std.sys.Fs } {
+    let dir_ok: bool = try {
+        let dir = std.path.parent(path)?
+        std.sys.Fs.make_dir_all(dir)?
+        true
+    } catch {
+        NotFound => true,
+        std.sys.IoError { .. } => false,
+    }
+    if !dir_ok {
+        return false
+    }
+    let content = serialize_yaml(cfg)
+    try {
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(content).view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+test "parse_yaml loads all Python rtsp/ui fields, cameras, layouts, and safe status JSON" {
+    let sample = """
+host: 192.168.1.50
+port: 554
+user: admin
+password: s@cret
+rtsp:
+  latency_ms: 150
+  protocols: tcp
+  stagger_ms: 200
+  reconnect_delay_s: 4.5
+ui:
+  pause_when_unmapped: false
+cameras:
+  - id: cam01
+    name: Entrance
+    channel_main: 101
+    channel_sub: 102
+    enabled: true
+  - id: cam02
+    name: Garden
+    channel_main: 201
+    channel_sub: 202
+    enabled: false
+layouts:
+  - name: Dual
+    cols: 2
+    rows: 1
+    quality: main
+    cameras:
+      - cam01
+      - cam02
+active_layout: 0
+"""
+    let cfg = parse_yaml(sample)
+    assert cfg.host == "192.168.1.50"
+    assert cfg.rtsp.stagger_ms == 200
+    assert cfg.rtsp.protocols == "tcp"
+    assert !cfg.ui.pause_when_unmapped
+    assert cfg.cameras.len() == 2
+    assert cfg.cameras[0].name == "Entrance"
+    assert build_rtsp_url(cfg, 101) == "rtsp://admin:s%40cret@192.168.1.50:554/ISAPI/Streaming/channels/101"
+
+    let st = status_payload("0.2.0-blood", cfg)
+    assert st.configured
+    assert st.cameras == 2
+    assert st.enabled_cameras == 1
+    assert st.grid == "2×1"
+    assert st.quality == "main"
+
+    let encoded = std.json.encode(st)
+    assert !encoded.contains("s@cret")
+    assert !encoded.contains("192.168.1.50")
+}

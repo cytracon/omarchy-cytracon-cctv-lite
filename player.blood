@@ -1,0 +1,173 @@
+namespace cctv_lite.player
+
+pub extern service GstShim {
+    fn init() -> i32 = "cctv_gst_init"
+    fn open(url: std.ffi.CStr, latency_ms: u32, use_vaapi: i32) -> u64 = "cctv_gst_open"
+    fn open_ex(
+        url: std.ffi.CStr,
+        latency_ms: u32,
+        use_vaapi: i32,
+        protocols: i32,
+        drop_on_latency: i32,
+        timeout_us: u64,
+        target_w: u32,
+        target_h: u32,
+        enable_audio: i32,
+    ) -> u64 = "cctv_gst_open_ex"
+    fn frame_seq(handle: u64) -> u64 = "cctv_gst_frame_seq"
+    fn width(handle: u64) -> u32 = "cctv_gst_width"
+    fn height(handle: u64) -> u32 = "cctv_gst_height"
+    fn copy_rgba(handle: u64, mut buf: [u8]) -> u64 = "cctv_gst_copy_rgba"
+    fn copy_rgba_zoom(handle: u64, mut buf: [u8], zoom_pct: u32, pan_x: i32, pan_y: i32) -> u64 = "cctv_gst_copy_rgba_zoom"
+    fn save_png(handle: u64, path: std.ffi.CStr) -> i32 = "cctv_gst_save_png"
+    fn is_errored(handle: u64) -> i32 = "cctv_gst_is_errored"
+    fn close(handle: u64) = "cctv_gst_close"
+    fn rec_start(url: std.ffi.CStr, mp4_path: std.ffi.CStr, protocols: i32) -> u64 = "cctv_gst_rec_start"
+    fn rec_stop(rec_handle: u64) = "cctv_gst_rec_stop"
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct StreamHandle {
+    pub raw: u64
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct RecHandle {
+    pub raw: u64
+}
+
+priv fn proto_mask(protocols: str) -> i32 {
+    match std.text.ascii_lower_str(protocols.trim()) {
+        "udp" => 1i32,
+        "udp-mcast" => 2i32,
+        "http" => 16i32,
+        _ => 4i32,
+    }
+}
+
+pub fn open_stream_cfg(
+    url: str,
+    rtsp: cctv_lite.config.RtspConfig,
+    target_w: u64 = 0,
+    target_h: u64 = 0,
+    enable_audio: bool = false,
+) -> StreamHandle needs { GstShim } {
+    let proto = proto_mask(rtsp.protocols)
+    provide { std.mem.Arena } {
+        let c_url = std.ffi.CStr.from_str(url) catch {
+            std.Malformed { .. } => return StreamHandle { raw: 0 },
+        }
+        let h = GstShim.open_ex(
+            c_url,
+            rtsp.latency_ms.to_u32(),
+            if rtsp.use_hardware_decode { 1i32 } else { 0i32 },
+            proto,
+            if rtsp.drop_on_latency { 1i32 } else { 0i32 },
+            rtsp.timeout_us,
+            target_w.to_u32(),
+            target_h.to_u32(),
+            if enable_audio { 1i32 } else { 0i32 },
+        )
+        StreamHandle { raw: h }
+    }
+}
+
+pub fn open_stream(url: str, latency_ms: u64, use_vaapi: bool) -> StreamHandle needs { GstShim } {
+    provide { std.mem.Arena } {
+        let c_url = std.ffi.CStr.from_str(url) catch {
+            std.Malformed { .. } => return StreamHandle { raw: 0 },
+        }
+        let h = GstShim.open(c_url, latency_ms.to_u32(), if use_vaapi { 1i32 } else { 0i32 })
+        StreamHandle { raw: h }
+    }
+}
+
+pub fn close_stream(h: StreamHandle) needs { GstShim } {
+    if h.raw != 0 {
+        GstShim.close(h.raw)
+    }
+}
+
+pub fn stream_frames(h: StreamHandle) -> u64 needs { GstShim } {
+    if h.raw == 0 {
+        return 0
+    }
+    GstShim.frame_seq(h.raw)
+}
+
+pub fn stream_size(h: StreamHandle) -> (u64, u64) needs { GstShim } {
+    if h.raw == 0 {
+        return (0, 0)
+    }
+    (GstShim.width(h.raw).to_u64(), GstShim.height(h.raw).to_u64())
+}
+
+pub fn copy_rgba_frame_zoom(
+    h: StreamHandle,
+    mut out: Vec<u8>,
+    zoom_pct: u64 = 100,
+    pan_x: i64 = 0,
+    pan_y: i64 = 0,
+) -> (u64, u64, bool) needs { GstShim } {
+    if h.raw == 0 {
+        return (0, 0, false)
+    }
+    let dims = stream_size(h)
+    let w = dims.0
+    let hh = dims.1
+    if w == 0 || hh == 0 {
+        return (0, 0, false)
+    }
+    let needed = w * hh * 4
+    if out.len() != needed {
+        out = Vec.filled(needed, 0u8)
+    }
+    let copied = if zoom_pct <= 100 {
+        GstShim.copy_rgba(h.raw, mut out.items.slice_mut(0, needed))
+    } else {
+        GstShim.copy_rgba_zoom(h.raw, mut out.items.slice_mut(0, needed), zoom_pct.to_u32(), pan_x.to_i32(), pan_y.to_i32())
+    }
+    (w, hh, copied == needed)
+}
+
+pub fn copy_rgba_frame(h: StreamHandle, mut out: Vec<u8>) -> (u64, u64, bool) needs { GstShim } {
+    copy_rgba_frame_zoom(h, mut out, 100, 0, 0)
+}
+
+pub fn save_snapshot_png(h: StreamHandle, path: str) -> bool needs { GstShim } {
+    if h.raw == 0 || path.is_empty() {
+        return false
+    }
+    provide { std.mem.Arena } {
+        let c_path = std.ffi.CStr.from_str(path) catch {
+            std.Malformed { .. } => return false,
+        }
+        GstShim.save_png(h.raw, c_path) != 0
+    }
+}
+
+pub fn start_recording(url: str, mp4_path: str, protocols: str) -> RecHandle needs { GstShim } {
+    let proto = proto_mask(protocols)
+    provide { std.mem.Arena } {
+        let c_url = std.ffi.CStr.from_str(url) catch {
+            std.Malformed { .. } => return RecHandle { raw: 0 },
+        }
+        let c_mp4 = std.ffi.CStr.from_str(mp4_path) catch {
+            std.Malformed { .. } => return RecHandle { raw: 0 },
+        }
+        RecHandle { raw: GstShim.rec_start(c_url, c_mp4, proto) }
+    }
+}
+
+pub fn stop_recording(r: RecHandle) needs { GstShim } {
+    if r.raw != 0 {
+        GstShim.rec_stop(r.raw)
+    }
+}
+
+pub fn stream_errored(h: StreamHandle) -> bool needs { GstShim } {
+    if h.raw == 0 {
+        return true
+    }
+    GstShim.is_errored(h.raw) != 0
+}

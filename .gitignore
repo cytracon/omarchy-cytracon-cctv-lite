@@ -1,9 +1,6 @@
-__pycache__/
-*.pyc
-*.pyo
-.venv/
+.blood/
+target/
+*.o
+*.so
+cctv-lite-blood
 config.yaml
-*.yaml.bak
-*.yaml.before*
-.env
-.DS_Store

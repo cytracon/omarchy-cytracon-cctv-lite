@@ -1,0 +1,24 @@
+Package {
+    name: "cctv_lite"
+    version: "0.2.0"
+    entry: "cctv_lite.main"
+    deps: [
+        Dep { name: "yaml", source: .Blood }
+        Dep { name: "xml", source: .Blood }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["cctv_gst_*"]
+        linux: Link {
+            c_sources: ["c/gst_shim.c"]
+            c_flags: [
+                "-I/usr/include/gstreamer-1.0",
+                "-I/usr/include/glib-2.0",
+                "-I/usr/lib/glib-2.0/include",
+                "-I/usr/include/libpng16"
+            ]
+            libs: ["gstreamer-1.0", "gstapp-1.0", "gobject-2.0", "glib-2.0", "png16"]
+        }
+    }
+}

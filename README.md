@@ -1,43 +1,30 @@
-# CCTV Lite
+# CCTV Lite (Blood Native)
 
-**What it is.** CCTV Lite is a live multi-camera viewer for a local NVR on **Omarchy** (Arch Linux + Hyprland). Point it at a Hikvision-style recorder over RTSP and watch cameras in a grid (sub or main stream, named layouts). It is a lightweight GTK viewer, not a full NVR.
+Native multi-camera RTSP NVR viewer written in **Blood** (`blood 0.0.28`) with a Wayland/Vulkan GPU UI (`pkg/ui`) and hardware-accelerated GStreamer VA-API decoding (`c/gst_shim.c`).
 
-GTK4 + libadwaita + GStreamer. Video is decoded with VA-API and converted to BGRA on the GPU (`vapostproc`). A large view plays only that camera's main stream.
+## Features
 
-`omarchy install cctv-lite` installs the viewer **and** enables the bar plugin ([cytracon/omarchy-cytracon-bar-cctv-lite](https://github.com/cytracon/omarchy-cytracon-bar-cctv-lite)).
+- **Full-Viewport Multi-Camera Grid**: Edge-to-edge 4×4 (or custom `cols×rows`) grid with staggered RTSP connection startup, GPU tile scaling (`vapostproc`), and silent-freeze auto-reconnect watchdog.
+- **H.264 & H.265 VA-API Decode**: Hardware decoding (`vah264dec` / `vah265dec` + automatic CPU fallback) with SIMD-friendly 32-bit BGRA→RGBA conversion and non-blocking teardown threads.
+- **Detail View**: Click any camera for full-resolution main stream (`Esc` returns to grid, `←`/`→` step cameras) with live FPS/resolution overlay, **1-click PNG Snapshot** (`~/Pictures/CCTV-Lite/`), **lossless zero-transcode MP4 Recording** (`~/Videos/CCTV-Lite/`), optional **Live Audio**, and **100%–400% Digital Zoom & Pan**.
+- **6-Tab Settings UI**: Connection (RTSP, ISAPI HTTP, Auto-VPN), Stream (latency, stagger, protocol, HW decode), Interface, Cameras (reorder ↑/↓, Sort 1–16 / A–Z, rename, enable/disable), **Custom Layouts Editor**, and Actions (ISAPI NVR name sync).
+- **Omarchy Bar Plugin Compatible**: `cctv-lite --status` (~4 ms, zero secrets in output) and `cctv-lite --test-stream`.
 
-## Privacy
+## Requirements
 
-Camera host, password, and layout live only in **`~/.config/cctv-lite/config.yaml`** (mode 600). That file is never part of this repository. `data/config.yaml.example` is an empty template.
+- [Blood](https://blood-lang.org) `0.0.28`, `clang`, `lld`
+- `wgpu-native` v29 in `/usr/local/include/webgpu/` and `/usr/local/lib/libwgpu_native.so`
+- `gstreamer`, `gst-plugins-base`, `gst-plugins-good`, `gst-plugins-bad`, `gst-libav`, `gst-plugin-va`, `libpng`
 
-## Install on Omarchy
-
-```bash
-omarchy install cctv-lite
-```
-
-or from a checkout:
+## Build & Install
 
 ```bash
 ./install-local.sh
 ```
 
-Existing `~/.config/cctv-lite/config.yaml` is kept. The installer does not write credentials.
-
-## CLI
+Or check/test/build manually:
 
 ```bash
-cctv-lite --version
-cctv-lite --status          # JSON for the bar plugin; no secrets
-cctv-lite --sync-names      # optional ISAPI name refresh
+blood check && blood lint && blood test
+blood build cctv_lite.main --opt 1 -o ~/.local/share/blood-apps/bin/cctv-lite-blood
 ```
-
-## Plugin
-
-```bash
-omarchy plugin add https://github.com/cytracon/omarchy-cytracon-bar-cctv-lite.git --enable
-```
-
-## License
-
-MIT.

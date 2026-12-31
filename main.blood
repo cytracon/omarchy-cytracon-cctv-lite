@@ -1,0 +1,155 @@
+namespace cctv_lite
+
+pub fn version() -> str {
+    "0.2.10-blood"
+}
+
+@derive(std.Eq, std.Show)
+pub enum CliAction {
+    Version
+    Status { config_path: Option<str> }
+    WriteConfig { config_path: Option<str> }
+    SyncNames { config_path: Option<str> }
+    VpnStatus { config_path: Option<str> }
+    TestStream { config_path: Option<str> }
+    Gui { config_path: Option<str> }
+    Help
+}
+
+pub fn parse_args(args: [str]) -> CliAction {
+    let cfg_path: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--config" && i + 1 < args.len() {
+            cfg_path = .Some(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    for a in args {
+        match a {
+            "--version" | "-V" => return .Version,
+            "--status" => return .Status { config_path: cfg_path },
+            "--write-config" => return .WriteConfig { config_path: cfg_path },
+            "--sync-names" => return .SyncNames { config_path: cfg_path },
+            "--vpn-status" => return .VpnStatus { config_path: cfg_path },
+            "--test-stream" => return .TestStream { config_path: cfg_path },
+            "--gui" => return .Gui { config_path: cfg_path },
+            "--help" | "-h" => return .Help,
+            _ => (),
+        }
+    }
+    .Gui { config_path: cfg_path }
+}
+
+priv fn write_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$s\n")?
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    provide { ui.WindowHost, cctv_lite.player.GstShim } {
+        try {
+            let args = std.os.args()
+            let act = parse_args(args.view_of())
+            match move act {
+                .Version => {
+                    write_line(version())?
+                    0
+                },
+                .Status { config_path } => {
+                    let path = config_path ?? cctv_lite.config.default_config_path()
+                    let cfg = cctv_lite.config.load_config(path)
+                    let payload = cctv_lite.config.status_payload(version(), cfg)
+                    let raw = std.json.encode(payload)
+                    let pretty = std.json.format_pretty(raw) catch { std.json.Bad { .. } => raw }
+                    write_line(pretty)?
+                    0
+                },
+                .WriteConfig { config_path } => {
+                    let path = config_path ?? cctv_lite.config.default_config_path()
+                    let cfg = cctv_lite.config.load_config(path)
+                    if cctv_lite.config.save_config(cfg, path) {
+                        write_line("Wrote $path")?
+                        0
+                    } else {
+                        write_line("Failed to write $path")?
+                        1
+                    }
+                },
+                .VpnStatus { config_path } => {
+                    let path = config_path ?? cctv_lite.config.default_config_path()
+                    let cfg = cctv_lite.config.load_config(path)
+                    let active = cctv_lite.vpn.is_vpn_active(cfg.vpn_connection)
+                    write_line("vpn=${cfg.vpn_connection} active=$active")?
+                    0
+                },
+                .SyncNames { config_path } => {
+                    let path = config_path ?? cctv_lite.config.default_config_path()
+                    let cfg = cctv_lite.config.load_config(path)
+                    let res = cctv_lite.nvr.sync_names(mut cfg)
+                    if res.0 > 0 {
+                        let _saved = cctv_lite.config.save_config(cfg, path)
+                    }
+                    write_line(res.1)?
+                    if res.1.contains("nicht erreichbar") { 1 } else { 0 }
+                },
+                .TestStream { config_path } => {
+                    let path = config_path ?? cctv_lite.config.default_config_path()
+                    let cfg = cctv_lite.config.load_config(path)
+                    if cfg.cameras.is_empty() {
+                        write_line("No cameras configured")?
+                        return 1
+                    }
+                    let cam = cfg.cameras[0]
+                    let url = cctv_lite.config.url_for_camera(cfg, cam, "sub")
+                    let _i = cctv_lite.player.GstShim.init()
+                    let h = cctv_lite.player.open_stream(url, cfg.rtsp.latency_ms, cfg.rtsp.use_hardware_decode)
+                    defer cctv_lite.player.close_stream(h)
+                    let ok = false
+                    for _step in 0..40 {
+                        std.sys.Clock.sleep(std.time.Duration { ns: 150_000_000 })
+                        let seq = cctv_lite.player.stream_frames(h)
+                        if seq > 0 {
+                            let sz = cctv_lite.player.stream_size(h)
+                            write_line("OK camera=${cam.name} frames=$seq size=${sz.0}x${sz.1}")?
+                            ok = true
+                            break
+                        }
+                        if cctv_lite.player.stream_errored(h) {
+                            write_line("ERROR camera=${cam.name} stream errored")?
+                            break
+                        }
+                    }
+                    if !ok {
+                        write_line("TIMEOUT camera=${cam.name} 0 frames received")?
+                        return 1
+                    }
+                    0
+                },
+                .Gui { config_path } => {
+                    let path = config_path ?? cctv_lite.config.default_config_path()
+                    let cfg = cctv_lite.config.load_config(path)
+                    cctv_lite.gui.run_gui(move cfg, path)
+                },
+                .Help => {
+                    write_line("cctv-lite (${version()}) — flags: --version | --status | --write-config | --sync-names | --vpn-status | --gui [--config FILE]")?
+                    0
+                },
+            }
+        } catch {
+            std.sys.IoError { .. } => 1,
+        }
+    }
+}
+
+test "version is non-empty" {
+    assert !version().is_empty()
+}
+
+test "parse_args handles --status, --write-config, and --config" {
+    assert parse_args(["--status", "--config", "/tmp/c.yaml"]) == .Status { config_path: .Some("/tmp/c.yaml") }
+    assert parse_args(["--write-config"]) == .WriteConfig { config_path: .None }
+    assert parse_args(["--version"]) == .Version
+    assert parse_args([]) == .Gui { config_path: .None }
+}

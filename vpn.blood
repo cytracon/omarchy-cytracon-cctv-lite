@@ -1,0 +1,53 @@
+namespace cctv_lite.vpn
+
+pub fn is_vpn_active(name: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let trimmed = name.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    let nmcli = std.sys.which("nmcli", .AllowScripts)
+    let .Some(bin) = nmcli else { return false }
+    let cmd = std.sys.command(bin)
+    std.sys.arg(mut cmd, "-t")
+    std.sys.arg(mut cmd, "-f")
+    std.sys.arg(mut cmd, "NAME")
+    std.sys.arg(mut cmd, "connection")
+    std.sys.arg(mut cmd, "show")
+    std.sys.arg(mut cmd, "--active")
+    std.sys.timeout(mut cmd, 5_000_000_000)
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    for line in out.stdout.lines() {
+        if line.trim() == trimmed {
+            return true
+        }
+    }
+    false
+}
+
+pub fn set_vpn_state(name: str, up: bool) -> (bool, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let trimmed = name.trim()
+    if trimmed.is_empty() {
+        return (true, "")
+    }
+    let nmcli = std.sys.which("nmcli", .AllowScripts)
+    let .Some(bin) = nmcli else { return (false, "nmcli not found") }
+    let cmd = std.sys.command(bin)
+    std.sys.arg(mut cmd, "connection")
+    std.sys.arg(mut cmd, if up { "up" } else { "down" })
+    std.sys.arg(mut cmd, "id")
+    std.sys.arg(mut cmd, trimmed)
+    std.sys.timeout(mut cmd, 15_000_000_000)
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return (false, "nmcli invocation failed"),
+    }
+    match out.status {
+        .Code { code } if code == 0 => (true, out.stdout.trim()),
+        _ => (false, out.stderr.trim()),
+    }
+}
